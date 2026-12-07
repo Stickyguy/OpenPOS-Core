@@ -1,18 +1,38 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Product } from "./types/inventory";
 import { PosPage } from "./pages/PosPage";
 import { InventoryPage } from "./pages/InventoryPage";
 import { SalesPage } from "./pages/SalesPage";
+import { CashPage } from "./pages/CashPage";
+import { RestockPage } from "./pages/RestockPage";
 
-type View = "pos" | "inventory" | "sales";
+type View = "pos" | "inventory" | "sales" | "cash" | "restock";
 
 const NAV_ITEMS: { id: View; label: string }[] = [
   { id: "pos", label: "Punto de Venta" },
   { id: "inventory", label: "Inventario" },
   { id: "sales", label: "Ventas del día" },
+  { id: "cash", label: "Caja" },
+  { id: "restock", label: "Resurtido" },
 ];
 
 export default function App() {
   const [view, setView] = useState<View>("pos");
+  const [lowStockCount, setLowStockCount] = useState(0);
+
+  const refreshLowStockBadge = useCallback(async () => {
+    try {
+      const list = await invoke<Product[]>("get_low_stock_products");
+      setLowStockCount(list.length);
+    } catch {
+      // Badge is advisory; individual views surface DB errors directly.
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshLowStockBadge();
+  }, [view, refreshLowStockBadge]);
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -26,19 +46,30 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setView(item.id)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${
                     view === item.id
                       ? "bg-white text-slate-900"
                       : "text-slate-300 hover:bg-slate-800 hover:text-white"
                   }`}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {item.id === "restock" && lowStockCount > 0 && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.2 text-[10px] font-bold leading-4 ${
+                        view === "restock"
+                          ? "bg-red-600 text-white"
+                          : "bg-amber-400 text-slate-950"
+                      }`}
+                    >
+                      {lowStockCount}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
           </div>
 
-          <div className="hidden text-[11px] text-slate-400 sm:block">
+          <div className="hidden text-[11px] text-slate-400 lg:block">
             {view === "pos"
               ? "F2 Buscar · F12 Cobrar · Esc Limpiar/Cerrar"
               : view === "inventory"
@@ -49,9 +80,11 @@ export default function App() {
       </nav>
 
       <div className="flex-1">
-        {view === "pos" && <PosPage />}
-        {view === "inventory" && <InventoryPage />}
-        {view === "sales" && <SalesPage />}
+        {view === "pos" && <PosPage onInventoryChanged={refreshLowStockBadge} />}
+        {view === "inventory" && <InventoryPage onInventoryChanged={refreshLowStockBadge} />}
+        {view === "sales" && <SalesPage onInventoryChanged={refreshLowStockBadge} />}
+        {view === "cash" && <CashPage />}
+        {view === "restock" && <RestockPage />}
       </div>
     </div>
   );

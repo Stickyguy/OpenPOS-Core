@@ -2,10 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Product, formatCurrency, formatStock } from "../types/inventory";
 import { CartItem, PAYMENT_METHOD_LABELS, Sale } from "../types/sales";
+import { CashSession } from "../types/cash";
 import { CheckoutModal } from "../components/CheckoutModal";
+import { OpenCashModal } from "../components/OpenCashModal";
 
-export function PosPage() {
+interface PosPageProps {
+  onInventoryChanged?: () => void;
+}
+
+export function PosPage({ onInventoryChanged }: PosPageProps) {
   const searchRef = useRef<HTMLInputElement>(null);
+
+  const [activeSession, setActiveSession] = useState<CashSession | null>(null);
+  const [sessionChecked, setSessionChecked] = useState(false);
+  const [openCashPrompt, setOpenCashPrompt] = useState(false);
 
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState<Product[]>([]);
@@ -32,10 +42,28 @@ export function PosPage() {
     }
   }, []);
 
+  const checkCashSession = useCallback(async () => {
+    try {
+      const session = await invoke<CashSession | null>("get_active_cash_session");
+      setActiveSession(session);
+      setOpenCashPrompt(session === null);
+    } catch (err) {
+      setNotice({ kind: "error", text: String(err) });
+    } finally {
+      setSessionChecked(true);
+    }
+  }, []);
+
   useEffect(() => {
-    focusSearch();
+    checkCashSession();
     loadQuickProducts();
-  }, [focusSearch, loadQuickProducts]);
+  }, [checkCashSession, loadQuickProducts]);
+
+  useEffect(() => {
+    if (sessionChecked && activeSession && !openCashPrompt) {
+      focusSearch();
+    }
+  }, [sessionChecked, activeSession, openCashPrompt, focusSearch]);
 
   // Search active products as the cashier types.
   useEffect(() => {
@@ -65,19 +93,23 @@ export function PosPage() {
   // Counter keyboard shortcuts: F2 focus search, F12 checkout, Esc clear search when no modal open.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (checkoutOpen) return;
+      if (checkoutOpen || openCashPrompt) return;
 
       if (e.key === "F2") {
         e.preventDefault();
         focusSearch();
       } else if (e.key === "F12") {
         e.preventDefault();
-        if (cart.length > 0) setCheckoutOpen(true);
+        if (!activeSession) {
+          setOpenCashPrompt(true);
+        } else if (cart.length > 0) {
+          setCheckoutOpen(true);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [checkoutOpen, cart.length, focusSearch]);
+  }, [checkoutOpen, openCashPrompt, activeSession, cart.length, focusSearch]);
 
   const addProductToCart = useCallback(
     (product: Product) => {
@@ -201,6 +233,7 @@ export function PosPage() {
     setQuery("");
     setSuggestions([]);
     loadQuickProducts();
+    onInventoryChanged?.();
 
     const changeNote =
       sale.payment_method === "CASH"
@@ -215,6 +248,21 @@ export function PosPage() {
 
   return (
     <div className="mx-auto flex h-[calc(100vh-3rem)] w-full max-w-[1440px] flex-col gap-3 p-4">
+      {sessionChecked && !activeSession && (
+        <div className="flex items-center justify-between rounded-md border border-amber-300 bg-amber-50 px-3.5 py-2 text-sm text-amber-950">
+          <span>
+            <strong>Caja cerrada:</strong> abre caja con tu fondo inicial antes de cobrar.
+          </span>
+          <button
+            type="button"
+            onClick={() => setOpenCashPrompt(true)}
+            className="rounded-md bg-amber-900 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-800"
+          >
+            Abrir caja ahora
+          </button>
+        </div>
+      )}
+
       {notice && (
         <div
           className={`flex items-center justify-between rounded-md border px-3.5 py-2 text-sm font-medium ${
@@ -452,10 +500,22 @@ export function PosPage() {
             <button
               type="button"
               disabled={cart.length === 0}
-              onClick={() => setCheckoutOpen(true)}
+              onClick={() => {
+                if (!activeSession) {
+                  setOpenCashPrompt(true);
+                } else {
+                  setCheckoutOpen(true);
+                }
+              }}
               className="w-full rounded-lg bg-emerald-600 py-3 text-base font-semibold text-white shadow-xs transition hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500"
             >
-              Cobrar <span className="ml-1.5 text-xs font-normal opacity-85">F12</span>
+              {activeSession ? (
+                <>
+                  Cobrar <span className="ml-1.5 text-xs font-normal opacity-85">F12</span>
+                </>
+              ) : (
+                "Abrir caja para cobrar"
+              )}
             </button>
           </div>
         </section>
@@ -470,6 +530,21 @@ export function PosPage() {
             focusSearch();
           }}
           onCompleted={handleSaleCompleted}
+        />
+      )}
+
+      {openCashPrompt && (
+        <OpenCashModal
+          onOpened={(session) => {
+            setActiveSession(session);
+            setOpenCashPrompt(false);
+            setNotice({
+              kind: "success",
+              text: `Caja abierta (Turno #${session.id}) · Fondo inicial: ${formatCurrency(session.opening_amount)}`,
+            });
+            focusSearch();
+          }}
+          onDismiss={() => setOpenCashPrompt(false)}
         />
       )}
     </div>

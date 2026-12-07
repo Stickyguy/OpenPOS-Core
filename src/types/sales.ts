@@ -30,7 +30,10 @@ export interface Sale {
   payment_method: PaymentMethod;
   amount_paid: number;
   change_given: number;
-  status: string;
+  status: "COMPLETED" | "CANCELLED" | string;
+  cash_session_id: number | null;
+  cancelled_at: string | null;
+  cancellation_reason: string | null;
   created_at: string;
   items: SaleItem[];
 }

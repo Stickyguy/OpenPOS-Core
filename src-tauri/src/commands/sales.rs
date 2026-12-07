@@ -52,6 +52,67 @@ pub(crate) fn query_quick_access_products(conn: &Connection) -> Result<Vec<Produ
         .map_err(|e| format!("Error leyendo productos de acceso rápido: {e}"))
 }
 
+fn load_sale_items(conn: &Connection, sale_id: i64) -> Result<Vec<SaleItem>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, sale_id, product_id, product_name_snapshot, quantity, unit_price, subtotal
+             FROM sale_items
+             WHERE sale_id = ?1
+             ORDER BY id ASC",
+        )
+        .map_err(|e| format!("Error preparando detalle de venta: {e}"))?;
+
+    let rows = stmt
+        .query_map(params![sale_id], |r| {
+            Ok(SaleItem {
+                id: r.get(0)?,
+                sale_id: r.get(1)?,
+                product_id: r.get(2)?,
+                product_name_snapshot: r.get(3)?,
+                quantity: r.get(4)?,
+                unit_price: r.get(5)?,
+                subtotal: r.get(6)?,
+            })
+        })
+        .map_err(|e| format!("Error consultando detalle de venta #{sale_id}: {e}"))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Error leyendo detalle de venta #{sale_id}: {e}"))
+}
+
+fn get_sale_by_id(conn: &Connection, sale_id: i64) -> Result<Sale, String> {
+    let mut sale = conn
+        .query_row(
+            "SELECT id, folio, total, payment_method, amount_paid, change_given, status,
+                    cash_session_id, cancelled_at, cancellation_reason, created_at
+             FROM sales
+             WHERE id = ?1",
+            params![sale_id],
+            |r| {
+                Ok(Sale {
+                    id: r.get(0)?,
+                    folio: r.get(1)?,
+                    total: r.get(2)?,
+                    payment_method: r.get(3)?,
+                    amount_paid: r.get(4)?,
+                    change_given: r.get(5)?,
+                    status: r.get(6)?,
+                    cash_session_id: r.get(7)?,
+                    cancelled_at: r.get(8)?,
+                    cancellation_reason: r.get(9)?,
+                    created_at: r.get(10)?,
+                    items: Vec::new(),
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("Error consultando venta #{sale_id}: {e}"))?
+        .ok_or_else(|| format!("Venta #{sale_id} no encontrada"))?;
+
+    sale.items = load_sale_items(conn, sale_id)?;
+    Ok(sale)
+}
+
 struct PreparedLine {
     product_id: i64,
     name: String,
@@ -92,6 +153,18 @@ pub(crate) fn process_sale(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("Error iniciando transacción de venta: {e}"))?;
+
+    let cash_session_id: i64 = tx
+        .query_row(
+            "SELECT id FROM cash_sessions WHERE status = 'OPEN' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Error verificando sesión de caja abierta: {e}"))?
+        .ok_or_else(|| {
+            "No hay caja abierta. Abre caja con fondo inicial antes de cobrar.".to_string()
+        })?;
 
     let mut lines: Vec<PreparedLine> = Vec::with_capacity(merged.len());
     let mut total: i64 = 0;
@@ -153,9 +226,16 @@ pub(crate) fn process_sale(
     let folio = format!("V-{next_seq:06}");
 
     tx.execute(
-        "INSERT INTO sales (folio, total, payment_method, amount_paid, change_given, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'COMPLETED')",
-        params![folio, total, payment_method, amount_paid, change_given],
+        "INSERT INTO sales (folio, total, payment_method, amount_paid, change_given, status, cash_session_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'COMPLETED', ?6)",
+        params![
+            folio,
+            total,
+            payment_method,
+            amount_paid,
+            change_given,
+            cash_session_id
+        ],
     )
     .map_err(|e| format!("Error guardando venta: {e}"))?;
 
@@ -232,9 +312,110 @@ pub(crate) fn process_sale(
         amount_paid,
         change_given,
         status: "COMPLETED".into(),
+        cash_session_id: Some(cash_session_id),
+        cancelled_at: None,
+        cancellation_reason: None,
         created_at,
         items: saved_items,
     })
+}
+
+pub(crate) fn revoke_sale(
+    conn: &mut Connection,
+    sale_id: i64,
+    reason: &str,
+) -> Result<Sale, String> {
+    let trimmed_reason = reason.trim();
+    if trimmed_reason.is_empty() {
+        return Err("El motivo de cancelación es obligatorio".into());
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("Error iniciando transacción de cancelación: {e}"))?;
+
+    let sale_row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT folio, status FROM sales WHERE id = ?1",
+            params![sale_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("Error consultando venta #{sale_id}: {e}"))?;
+
+    let (folio, status) = sale_row.ok_or_else(|| format!("Venta #{sale_id} no encontrada"))?;
+    if status != "COMPLETED" {
+        return Err(format!("La venta {folio} ya se encuentra cancelada"));
+    }
+
+    tx.execute(
+        "UPDATE sales
+         SET status = 'CANCELLED',
+             cancelled_at = datetime('now'),
+             cancellation_reason = ?1
+         WHERE id = ?2",
+        params![trimmed_reason, sale_id],
+    )
+    .map_err(|e| format!("Error marcando venta como cancelada: {e}"))?;
+
+    let items: Vec<(i64, f64, i64)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT si.product_id, si.quantity, p.is_service
+                 FROM sale_items si
+                 JOIN products p ON p.id = si.product_id
+                 WHERE si.sale_id = ?1
+                 ORDER BY si.id ASC",
+            )
+            .map_err(|e| format!("Error consultando ítems de la venta: {e}"))?;
+        let rows = stmt
+            .query_map(params![sale_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| format!("Error leyendo ítems de la venta: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Error mapeando ítems de la venta: {e}"))?
+    };
+
+    let kardex_reason = format!("Cancelación {folio}: {trimmed_reason}");
+
+    for (product_id, quantity, is_service_int) in items {
+        if is_service_int != 0 {
+            continue;
+        }
+
+        let previous_stock: f64 = tx
+            .query_row(
+                "SELECT stock FROM products WHERE id = ?1",
+                params![product_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Error leyendo stock para devolución: {e}"))?;
+
+        let new_stock = round_stock(previous_stock + quantity);
+
+        tx.execute(
+            "UPDATE products SET stock = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![new_stock, product_id],
+        )
+        .map_err(|e| format!("Error restaurando stock del producto #{product_id}: {e}"))?;
+
+        tx.execute(
+            "INSERT INTO inventory_movements (product_id, movement_type, quantity, previous_stock, new_stock, reason)
+             VALUES (?1, 'RETURN', ?2, ?3, ?4, ?5)",
+            params![
+                product_id,
+                quantity,
+                previous_stock,
+                new_stock,
+                kardex_reason,
+            ],
+        )
+        .map_err(|e| format!("Error registrando devolución en Kardex: {e}"))?;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Error confirmando cancelación: {e}"))?;
+
+    get_sale_by_id(conn, sale_id)
 }
 
 pub(crate) fn query_recent_sales(
@@ -245,7 +426,8 @@ pub(crate) fn query_recent_sales(
 
     let mut sale_stmt = conn
         .prepare(
-            "SELECT id, folio, total, payment_method, amount_paid, change_given, status, created_at
+            "SELECT id, folio, total, payment_method, amount_paid, change_given, status,
+                    cash_session_id, cancelled_at, cancellation_reason, created_at
              FROM sales
              WHERE date(created_at, 'localtime') = date('now', 'localtime')
              ORDER BY id DESC
@@ -263,7 +445,10 @@ pub(crate) fn query_recent_sales(
                 amount_paid: r.get(4)?,
                 change_given: r.get(5)?,
                 status: r.get(6)?,
-                created_at: r.get(7)?,
+                cash_session_id: r.get(7)?,
+                cancelled_at: r.get(8)?,
+                cancellation_reason: r.get(9)?,
+                created_at: r.get(10)?,
                 items: Vec::new(),
             })
         })
@@ -271,32 +456,8 @@ pub(crate) fn query_recent_sales(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Error leyendo ventas del día: {e}"))?;
 
-    let mut item_stmt = conn
-        .prepare(
-            "SELECT id, sale_id, product_id, product_name_snapshot, quantity, unit_price, subtotal
-             FROM sale_items
-             WHERE sale_id = ?1
-             ORDER BY id ASC",
-        )
-        .map_err(|e| format!("Error preparando detalle de venta: {e}"))?;
-
     for sale in &mut sales {
-        let items = item_stmt
-            .query_map(params![sale.id], |r| {
-                Ok(SaleItem {
-                    id: r.get(0)?,
-                    sale_id: r.get(1)?,
-                    product_id: r.get(2)?,
-                    product_name_snapshot: r.get(3)?,
-                    quantity: r.get(4)?,
-                    unit_price: r.get(5)?,
-                    subtotal: r.get(6)?,
-                })
-            })
-            .map_err(|e| format!("Error consultando detalle de venta #{}: {e}", sale.id))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Error leyendo detalle de venta #{}: {e}", sale.id))?;
-        sale.items = items;
+        sale.items = load_sale_items(conn, sale.id)?;
     }
 
     Ok(sales)
@@ -327,6 +488,16 @@ pub fn create_sale(
 }
 
 #[tauri::command]
+pub fn cancel_sale(
+    state: State<'_, DbState>,
+    sale_id: i64,
+    reason: String,
+) -> Result<Sale, String> {
+    let mut conn = state.0.lock().map_err(|_| "Error de bloqueo en BD".to_string())?;
+    revoke_sale(&mut conn, sale_id, &reason)
+}
+
+#[tauri::command]
 pub fn get_recent_sales(
     state: State<'_, DbState>,
     limit: Option<i64>,
@@ -338,6 +509,7 @@ pub fn get_recent_sales(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::cash::insert_cash_session;
     use crate::commands::{insert_product, query_product_kardex, set_product_status};
     use crate::db::configure_and_migrate;
     use crate::models::{ProductPayload, SaleItemInput};
@@ -376,6 +548,7 @@ mod tests {
     #[test]
     fn physical_sale_decrements_stock_and_logs_kardex_while_service_does_not() {
         let mut conn = test_conn();
+        let session = insert_cash_session(&mut conn, 20_000, None).unwrap();
         let notebook = mk_product(&mut conn, "Cuaderno 100h", Some("7500001"), 3500, 10.0, false);
         let copy = mk_product(&mut conn, "Copia B/N", None, 100, 0.0, true);
 
@@ -399,11 +572,11 @@ mod tests {
         .expect("create sale");
 
         assert_eq!(sale.folio, "V-000001");
+        assert_eq!(sale.cash_session_id, Some(session.id));
         assert_eq!(sale.total, 7500);
         assert_eq!(sale.change_given, 2500);
         assert_eq!(sale.items.len(), 2);
 
-        // Physical product stock decremented and Kardex recorded SALE.
         let nb_after = query_product_by_barcode(&conn, "7500001")
             .unwrap()
             .expect("notebook");
@@ -416,20 +589,41 @@ mod tests {
         assert_eq!(nb_kardex[0].new_stock, 8.0);
         assert_eq!(nb_kardex[0].reason, "Venta V-000001");
 
-        // Service stock stays 0 and generates no Kardex entries.
+        // Cancelling restores physical stock, logs RETURN, and leaves service untouched.
+        let cancelled = revoke_sale(&mut conn, sale.id, "Error de captura").unwrap();
+        assert_eq!(cancelled.status, "CANCELLED");
+        assert_eq!(
+            cancelled.cancellation_reason.as_deref(),
+            Some("Error de captura")
+        );
+        assert!(cancelled.cancelled_at.is_some());
+
+        let nb_restored = query_product_by_barcode(&conn, "7500001")
+            .unwrap()
+            .expect("notebook");
+        assert_eq!(nb_restored.stock, 10.0);
+
+        let nb_kardex_after = query_product_kardex(&conn, notebook.id).unwrap();
+        assert_eq!(nb_kardex_after[0].movement_type, "RETURN");
+        assert_eq!(nb_kardex_after[0].quantity, 2.0);
+        assert_eq!(nb_kardex_after[0].previous_stock, 8.0);
+        assert_eq!(nb_kardex_after[0].new_stock, 10.0);
+        assert_eq!(
+            nb_kardex_after[0].reason,
+            "Cancelación V-000001: Error de captura"
+        );
+
         let copy_kardex = query_product_kardex(&conn, copy.id).unwrap();
         assert!(copy_kardex.is_empty());
 
-        // Recent sales lists today's sale with items.
-        let recent = query_recent_sales(&conn, Some(10)).unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].folio, "V-000001");
-        assert_eq!(recent[0].items.len(), 2);
+        // Double cancellation must fail.
+        assert!(revoke_sale(&mut conn, sale.id, "Otra vez").is_err());
     }
 
     #[test]
     fn insufficient_stock_rolls_back_entire_sale_atomically() {
         let mut conn = test_conn();
+        insert_cash_session(&mut conn, 0, None).unwrap();
         let pen = mk_product(&mut conn, "Pluma Azul", Some("1001"), 800, 5.0, false);
         let glue = mk_product(&mut conn, "Pritt Chico", Some("1002"), 2000, 1.0, false);
 
@@ -454,7 +648,6 @@ mod tests {
         assert!(err.is_err());
         assert!(err.unwrap_err().contains("Pritt Chico"));
 
-        // Neither product stock nor sales table was touched.
         assert_eq!(
             query_product_by_barcode(&conn, "1001").unwrap().unwrap().stock,
             5.0

@@ -87,6 +87,36 @@ pub struct Sale {
     pub amount_paid: i64,
     pub change_given: i64,
     pub status: String,
+    pub cash_session_id: Option<i64>,
+    pub cancelled_at: Option<String>,
+    pub cancellation_reason: Option<String>,
     pub created_at: String,
     pub items: Vec<SaleItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CashSession {
+    pub id: i64,
+    pub opened_at: String,
+    pub closed_at: Option<String>,
+    pub opening_amount: i64,
+    pub expected_cash: Option<i64>,
+    pub counted_cash: Option<i64>,
+    pub difference: Option<i64>,
+    pub status: String,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CashSessionSummary {
+    pub session: CashSession,
+    pub cash_sales: i64,
+    pub card_sales: i64,
+    pub transfer_sales: i64,
+    pub other_sales: i64,
+    pub total_sales: i64,
+    pub completed_count: i64,
+    pub cancelled_count: i64,
+    pub cancelled_total: i64,
+    pub expected_cash: i64,
 }

@@ -41,6 +41,10 @@ pub fn configure_and_migrate(conn: &Connection) -> Result<(), String> {
         migrate_v2(conn)?;
     }
 
+    if version < 3 {
+        migrate_v3(conn)?;
+    }
+
     Ok(())
 }
 
@@ -140,6 +144,64 @@ fn migrate_v2(conn: &Connection) -> Result<(), String> {
         ",
     )
     .map_err(|e| format!("Error ejecutando migración v2 (ventas): {e}"))?;
+
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("Error inspeccionando tabla {table}: {e}"))?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("Error leyendo columnas de {table}: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Error mapeando columnas de {table}: {e}"))?;
+    Ok(names.iter().any(|n| n.eq_ignore_ascii_case(column)))
+}
+
+fn migrate_v3(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS cash_sessions (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            opened_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            closed_at      TEXT,
+            opening_amount INTEGER NOT NULL CHECK (opening_amount >= 0),
+            expected_cash  INTEGER,
+            counted_cash   INTEGER,
+            difference     INTEGER,
+            status         TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'CLOSED')),
+            notes          TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_cash_sessions_status ON cash_sessions(status);
+        ",
+    )
+    .map_err(|e| format!("Error ejecutando migración v3 (cash_sessions): {e}"))?;
+
+    if !has_column(conn, "sales", "cash_session_id")? {
+        conn.execute_batch(
+            "ALTER TABLE sales ADD COLUMN cash_session_id INTEGER REFERENCES cash_sessions(id) ON DELETE SET NULL;",
+        )
+        .map_err(|e| format!("Error agregando sales.cash_session_id: {e}"))?;
+    }
+    if !has_column(conn, "sales", "cancelled_at")? {
+        conn.execute_batch("ALTER TABLE sales ADD COLUMN cancelled_at TEXT;")
+            .map_err(|e| format!("Error agregando sales.cancelled_at: {e}"))?;
+    }
+    if !has_column(conn, "sales", "cancellation_reason")? {
+        conn.execute_batch("ALTER TABLE sales ADD COLUMN cancellation_reason TEXT;")
+            .map_err(|e| format!("Error agregando sales.cancellation_reason: {e}"))?;
+    }
+
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_sales_cash_session_id ON sales(cash_session_id);
+        PRAGMA user_version = 3;
+        ",
+    )
+    .map_err(|e| format!("Error finalizando migración v3: {e}"))?;
 
     Ok(())
 }

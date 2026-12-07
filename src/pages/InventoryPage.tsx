@@ -7,7 +7,11 @@ import { KardexModal } from "../components/KardexModal";
 
 type StatusFilter = "active" | "inactive" | "all";
 
-export function InventoryPage() {
+interface InventoryPageProps {
+  onInventoryChanged?: () => void;
+}
+
+export function InventoryPage({ onInventoryChanged }: InventoryPageProps) {
   const searchRef = useRef<HTMLInputElement>(null);
 
   const [products, setProducts] = useState<Product[]>([]);
@@ -86,6 +90,7 @@ export function InventoryPage() {
         isActive: !product.is_active,
       });
       loadProducts(search, statusFilter);
+      onInventoryChanged?.();
     } catch (err) {
       setError(String(err));
     }
@@ -331,6 +336,7 @@ export function InventoryPage() {
           onSaved={() => {
             setProductModalOpen(false);
             loadProducts(search, statusFilter);
+            onInventoryChanged?.();
           }}
           onCategoryCreated={(cat) =>
             setCategories((prev) => [...prev, cat].sort((a, b) => a.name.localeCompare(b.name)))
@@ -345,6 +351,7 @@ export function InventoryPage() {
           onAdjusted={() => {
             setStockProduct(null);
             loadProducts(search, statusFilter);
+            onInventoryChanged?.();
           }}
         />
       )}
