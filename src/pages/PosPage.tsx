@@ -1,0 +1,477 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Product, formatCurrency, formatStock } from "../types/inventory";
+import { CartItem, PAYMENT_METHOD_LABELS, Sale } from "../types/sales";
+import { CheckoutModal } from "../components/CheckoutModal";
+
+export function PosPage() {
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  const [query, setQuery] = useState("");
+  const [suggestions, setSuggestions] = useState<Product[]>([]);
+  const [activeSuggestion, setActiveSuggestion] = useState(0);
+  const [quickProducts, setQuickProducts] = useState<Product[]>([]);
+  const [cart, setCart] = useState<CartItem[]>([]);
+
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [notice, setNotice] = useState<{ kind: "error" | "success"; text: string } | null>(null);
+
+  const focusSearch = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    });
+  }, []);
+
+  const loadQuickProducts = useCallback(async () => {
+    try {
+      const list = await invoke<Product[]>("get_quick_access_products");
+      setQuickProducts(list);
+    } catch (err) {
+      setNotice({ kind: "error", text: String(err) });
+    }
+  }, []);
+
+  useEffect(() => {
+    focusSearch();
+    loadQuickProducts();
+  }, [focusSearch, loadQuickProducts]);
+
+  // Search active products as the cashier types.
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setSuggestions([]);
+      setActiveSuggestion(0);
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const rows = await invoke<Product[]>("get_products", {
+          search: trimmed,
+          includeInactive: false,
+        });
+        setSuggestions(rows.slice(0, 8));
+        setActiveSuggestion(0);
+      } catch (err) {
+        setNotice({ kind: "error", text: String(err) });
+      }
+    }, 90);
+
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  // Counter keyboard shortcuts: F2 focus search, F12 checkout, Esc clear search when no modal open.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (checkoutOpen) return;
+
+      if (e.key === "F2") {
+        e.preventDefault();
+        focusSearch();
+      } else if (e.key === "F12") {
+        e.preventDefault();
+        if (cart.length > 0) setCheckoutOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [checkoutOpen, cart.length, focusSearch]);
+
+  const addProductToCart = useCallback(
+    (product: Product) => {
+      setNotice(null);
+      setCart((prev) => {
+        const existing = prev.find((i) => i.product.id === product.id);
+        const nextQty = existing ? Math.round((existing.quantity + 1) * 10000) / 10000 : 1;
+
+        if (!product.is_service && nextQty > product.stock + 1e-9) {
+          setNotice({
+            kind: "error",
+            text: `Stock insuficiente para "${product.name}" (disponible: ${formatStock(product.stock)})`,
+          });
+          return prev;
+        }
+
+        if (existing) {
+          return prev.map((i) =>
+            i.product.id === product.id ? { product, quantity: nextQty } : i,
+          );
+        }
+        return [...prev, { product, quantity: 1 }];
+      });
+    },
+    [],
+  );
+
+  async function handleSearchKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Escape") {
+      setQuery("");
+      setSuggestions([]);
+      return;
+    }
+    if (e.key === "ArrowDown" && suggestions.length > 0) {
+      e.preventDefault();
+      setActiveSuggestion((idx) => (idx + 1) % suggestions.length);
+      return;
+    }
+    if (e.key === "ArrowUp" && suggestions.length > 0) {
+      e.preventDefault();
+      setActiveSuggestion((idx) => (idx - 1 + suggestions.length) % suggestions.length);
+      return;
+    }
+    if (e.key !== "Enter") return;
+
+    e.preventDefault();
+    const trimmed = query.trim();
+    if (!trimmed) return;
+
+    try {
+      const exact = await invoke<Product | null>("find_product_by_barcode", {
+        barcode: trimmed,
+      });
+
+      if (exact) {
+        addProductToCart(exact);
+        setQuery("");
+        setSuggestions([]);
+        return;
+      }
+
+      if (suggestions.length > 0) {
+        const chosen = suggestions[activeSuggestion] ?? suggestions[0];
+        addProductToCart(chosen);
+        setQuery("");
+        setSuggestions([]);
+        return;
+      }
+
+      setNotice({ kind: "error", text: `No se encontró producto activo para "${trimmed}"` });
+    } catch (err) {
+      setNotice({ kind: "error", text: String(err) });
+    }
+  }
+
+  function updateItemQuantity(productId: number, rawQty: number) {
+    if (!Number.isFinite(rawQty) || rawQty <= 0) {
+      setCart((prev) => prev.filter((i) => i.product.id !== productId));
+      return;
+    }
+
+    const qty = Math.round(rawQty * 10000) / 10000;
+    setCart((prev) =>
+      prev.map((item) => {
+        if (item.product.id !== productId) return item;
+        if (!item.product.is_service && qty > item.product.stock + 1e-9) {
+          setNotice({
+            kind: "error",
+            text: `Stock máximo disponible para "${item.product.name}": ${formatStock(item.product.stock)}`,
+          });
+          return item;
+        }
+        setNotice(null);
+        return { ...item, quantity: qty };
+      }),
+    );
+  }
+
+  function removeItem(productId: number) {
+    setCart((prev) => prev.filter((i) => i.product.id !== productId));
+    focusSearch();
+  }
+
+  const totalCents = useMemo(
+    () =>
+      cart.reduce(
+        (sum, item) => sum + Math.round(item.quantity * item.product.sale_price),
+        0,
+      ),
+    [cart],
+  );
+
+  const totalUnits = useMemo(
+    () => cart.reduce((sum, item) => sum + item.quantity, 0),
+    [cart],
+  );
+
+  function handleSaleCompleted(sale: Sale) {
+    setCheckoutOpen(false);
+    setCart([]);
+    setQuery("");
+    setSuggestions([]);
+    loadQuickProducts();
+
+    const changeNote =
+      sale.payment_method === "CASH"
+        ? ` · Cambio: ${formatCurrency(sale.change_given)}`
+        : "";
+    setNotice({
+      kind: "success",
+      text: `Venta ${sale.folio} registrada (${PAYMENT_METHOD_LABELS[sale.payment_method]}) · Total: ${formatCurrency(sale.total)}${changeNote}`,
+    });
+    focusSearch();
+  }
+
+  return (
+    <div className="mx-auto flex h-[calc(100vh-3rem)] w-full max-w-[1440px] flex-col gap-3 p-4">
+      {notice && (
+        <div
+          className={`flex items-center justify-between rounded-md border px-3.5 py-2 text-sm font-medium ${
+            notice.kind === "success"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+              : "border-red-200 bg-red-50 text-red-800"
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="ml-3 rounded px-1.5 py-0.5 text-xs opacity-70 hover:opacity-100"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      <div className="grid min-h-0 flex-1 grid-cols-12 gap-4">
+        {/* Left column: Barcode / search capture + Quick access grid */}
+        <section className="col-span-7 flex min-h-0 flex-col gap-3">
+          <div className="relative">
+            <input
+              ref={searchRef}
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={handleSearchKeyDown}
+              placeholder="Escanea código de barras (Enter) o busca por nombre / SKU... (F2)"
+              className="w-full rounded-lg border-2 border-slate-300 bg-white px-4 py-2.5 text-sm font-medium shadow-xs focus:border-slate-900 focus:outline-none"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery("");
+                  setSuggestions([]);
+                  focusSearch();
+                }}
+                className="absolute right-3 top-1/2 -translate-y-1/2 rounded px-1.5 py-0.5 text-xs text-slate-500 hover:bg-slate-100"
+              >
+                Esc
+              </button>
+            )}
+
+            {suggestions.length > 0 && (
+              <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-72 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
+                {suggestions.map((p, idx) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      addProductToCart(p);
+                      setQuery("");
+                      setSuggestions([]);
+                      focusSearch();
+                    }}
+                    className={`flex w-full items-center justify-between px-3.5 py-2 text-left text-sm ${
+                      idx === activeSuggestion ? "bg-slate-100" : "hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="min-w-0 pr-3">
+                      <div className="truncate font-medium text-slate-900">{p.name}</div>
+                      <div className="font-mono text-xs text-slate-500">
+                        {p.barcode ?? p.sku ?? "Sin código"} ·{" "}
+                        {p.is_service ? "Servicio" : `Stock: ${formatStock(p.stock)}`}
+                      </div>
+                    </div>
+                    <span className="shrink-0 font-mono font-semibold text-slate-900">
+                      {formatCurrency(p.sale_price)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col rounded-lg border border-slate-200 bg-white p-3.5 shadow-xs">
+            <div className="mb-2.5 flex items-center justify-between">
+              <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Acceso rápido (servicios y frecuentes)
+              </h2>
+              <span className="text-[11px] text-slate-400">1 clic agrega al carrito</span>
+            </div>
+
+            {quickProducts.length === 0 ? (
+              <div className="flex flex-1 items-center justify-center text-center text-sm text-slate-400">
+                Agrega productos o servicios en Inventario para verlos aquí.
+              </div>
+            ) : (
+              <div className="grid auto-rows-min grid-cols-3 gap-2.5 overflow-y-auto pr-0.5">
+                {quickProducts.map((p) => {
+                  const outOfStock = !p.is_service && p.stock <= 0;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      disabled={outOfStock}
+                      onClick={() => {
+                        addProductToCart(p);
+                        focusSearch();
+                      }}
+                      className="flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-left transition hover:border-slate-400 hover:bg-white active:scale-[0.99] disabled:opacity-45"
+                    >
+                      <div className="line-clamp-2 text-sm font-medium leading-snug text-slate-900">
+                        {p.name}
+                      </div>
+                      <div className="mt-2 flex items-center justify-between gap-1">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            p.is_service
+                              ? "bg-sky-100 text-sky-800"
+                              : outOfStock
+                                ? "bg-red-100 text-red-700"
+                                : "bg-slate-200 text-slate-700"
+                          }`}
+                        >
+                          {p.is_service ? "Servicio" : `Stock ${formatStock(p.stock)}`}
+                        </span>
+                        <span className="font-mono text-sm font-bold text-slate-900">
+                          {formatCurrency(p.sale_price)}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Right column: Cart & Checkout */}
+        <section className="col-span-5 flex min-h-0 flex-col rounded-lg border border-slate-200 bg-white shadow-xs">
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-2.5">
+            <div className="text-sm font-semibold text-slate-900">
+              Carrito{" "}
+              <span className="font-normal text-slate-500">
+                ({formatStock(totalUnits)} {totalUnits === 1 ? "artículo" : "artículos"})
+              </span>
+            </div>
+            {cart.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCart([]);
+                  focusSearch();
+                }}
+                className="text-xs font-medium text-red-600 hover:underline"
+              >
+                Vaciar
+              </button>
+            )}
+          </div>
+
+          <div className="flex-1 overflow-y-auto divide-y divide-slate-100 px-3">
+            {cart.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center gap-1 text-center text-sm text-slate-400">
+                <span>El carrito está vacío</span>
+                <span className="text-xs">Escanea un código o usa los botones rápidos</span>
+              </div>
+            ) : (
+              cart.map((item) => {
+                const lineSubtotal = Math.round(item.quantity * item.product.sale_price);
+                return (
+                  <div key={item.product.id} className="flex items-center gap-2 py-2.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm font-medium text-slate-900">
+                        {item.product.name}
+                      </div>
+                      <div className="font-mono text-xs text-slate-500">
+                        {formatCurrency(item.product.sale_price)} c/u
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => updateItemQuantity(item.product.id, item.quantity - 1)}
+                        className="h-7 w-7 rounded border border-slate-300 text-sm font-bold text-slate-700 hover:bg-slate-100"
+                        aria-label="Disminuir cantidad"
+                      >
+                        −
+                      </button>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0.01"
+                        value={item.quantity}
+                        onChange={(e) => {
+                          const parsed = Number(e.target.value);
+                          if (Number.isFinite(parsed) && parsed > 0) {
+                            updateItemQuantity(item.product.id, parsed);
+                          }
+                        }}
+                        className="h-7 w-14 rounded border border-slate-300 px-1 text-center font-mono text-xs font-semibold focus:border-slate-900 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => updateItemQuantity(item.product.id, item.quantity + 1)}
+                        className="h-7 w-7 rounded border border-slate-300 text-sm font-bold text-slate-700 hover:bg-slate-100"
+                        aria-label="Aumentar cantidad"
+                      >
+                        +
+                      </button>
+                    </div>
+
+                    <div className="w-20 text-right font-mono text-sm font-semibold tabular-nums text-slate-900">
+                      {formatCurrency(lineSubtotal)}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => removeItem(item.product.id)}
+                      className="rounded px-1.5 py-1 text-xs text-slate-400 hover:bg-red-50 hover:text-red-600"
+                      aria-label="Eliminar del carrito"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="border-t border-slate-200 bg-slate-50 p-4 space-y-3">
+            <div className="flex items-baseline justify-between">
+              <span className="text-sm font-medium text-slate-600">TOTAL</span>
+              <span className="font-mono text-3xl font-bold tracking-tight tabular-nums text-slate-900">
+                {formatCurrency(totalCents)}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              disabled={cart.length === 0}
+              onClick={() => setCheckoutOpen(true)}
+              className="w-full rounded-lg bg-emerald-600 py-3 text-base font-semibold text-white shadow-xs transition hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500"
+            >
+              Cobrar <span className="ml-1.5 text-xs font-normal opacity-85">F12</span>
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {checkoutOpen && (
+        <CheckoutModal
+          items={cart}
+          totalCents={totalCents}
+          onClose={() => {
+            setCheckoutOpen(false);
+            focusSearch();
+          }}
+          onCompleted={handleSaleCompleted}
+        />
+      )}
+    </div>
+  );
+}
