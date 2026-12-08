@@ -1,4 +1,5 @@
 pub mod cash;
+pub mod pdf_ticket;
 pub mod printer;
 pub mod sales;
 

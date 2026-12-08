@@ -2,7 +2,10 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { invoke } from "@tauri-apps/api/core";
 import { formatCurrency, formatStock } from "../types/inventory";
 import { PAYMENT_METHOD_LABELS, PaymentMethod, Sale, formatSaleTime } from "../types/sales";
+import { normalizeSettings } from "../types/settings";
 import { TicketPreviewModal } from "../components/TicketPreviewModal";
+import { PdfShareModal } from "../components/PdfShareModal";
+import { generateSaleTicketPdf } from "../utils/ticketPdf";
 
 const METHOD_BADGE: Record<PaymentMethod, string> = {
   CASH: "bg-emerald-100 text-emerald-800",
@@ -25,6 +28,14 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
   const [notice, setNotice] = useState<{ kind: "ok" | "warn"; text: string } | null>(null);
   const [previewSale, setPreviewSale] = useState<{ id: number; folio: string } | null>(null);
   const [printingId, setPrintingId] = useState<number | null>(null);
+  const [pdfBusyId, setPdfBusyId] = useState<number | null>(null);
+  const [pdfShare, setPdfShare] = useState<{
+    folio: string;
+    storeName: string;
+    filePath: string;
+    copiedToClipboard: boolean;
+    clipboardError?: string | null;
+  } | null>(null);
 
   const [cancellingSale, setCancellingSale] = useState<Sale | null>(null);
   const [cancelReason, setCancelReason] = useState("");
@@ -104,6 +115,44 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
       });
     } finally {
       setPrintingId(null);
+    }
+  }
+
+  async function handlePdfWhatsApp(sale: Sale) {
+    setPdfBusyId(sale.id);
+    setNotice(null);
+    try {
+      const raw = await invoke<Record<string, string>>("get_settings");
+      const cfg = normalizeSettings(raw);
+      const pdfBytes = generateSaleTicketPdf(cfg, sale, sale.items);
+      const filePath = await invoke<string>("save_ticket_pdf", {
+        folio: sale.folio,
+        pdfBytes: Array.from(pdfBytes),
+      });
+
+      let copiedToClipboard = false;
+      let clipboardError: string | null = null;
+      try {
+        await invoke("copy_file_to_clipboard", { filePath });
+        copiedToClipboard = true;
+      } catch (err) {
+        clipboardError = String(err);
+      }
+
+      setPdfShare({
+        folio: sale.folio,
+        storeName: cfg.store_name,
+        filePath,
+        copiedToClipboard,
+        clipboardError,
+      });
+    } catch (err) {
+      setNotice({
+        kind: "warn",
+        text: `No se pudo generar el PDF de ${sale.folio}: ${err}`,
+      });
+    } finally {
+      setPdfBusyId(null);
     }
   }
 
@@ -287,6 +336,17 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
+                            disabled={pdfBusyId === sale.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handlePdfWhatsApp(sale);
+                            }}
+                            className="rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                          >
+                            {pdfBusyId === sale.id ? "..." : "PDF / WhatsApp"}
+                          </button>
+                          <button
+                            type="button"
                             onClick={(e) => {
                               e.stopPropagation();
                               setPreviewSale({ id: sale.id, folio: sale.folio });
@@ -442,6 +502,17 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
           saleId={previewSale.id}
           folio={previewSale.folio}
           onClose={() => setPreviewSale(null)}
+        />
+      )}
+
+      {pdfShare && (
+        <PdfShareModal
+          folio={pdfShare.folio}
+          storeName={pdfShare.storeName}
+          filePath={pdfShare.filePath}
+          copiedToClipboard={pdfShare.copiedToClipboard}
+          clipboardError={pdfShare.clipboardError}
+          onClose={() => setPdfShare(null)}
         />
       )}
     </div>

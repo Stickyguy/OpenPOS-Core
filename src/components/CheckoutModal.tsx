@@ -3,11 +3,20 @@ import { invoke } from "@tauri-apps/api/core";
 import { centsToInput, formatCurrency, parseCurrencyToCents } from "../types/inventory";
 import { CartItem, CreateSalePayload, PaymentMethod, Sale } from "../types/sales";
 
+export type ReceiptMode = "physical" | "pdf" | "both" | "none";
+
+export interface CheckoutResult {
+  sale: Sale;
+  receiptMode: ReceiptMode;
+  whatsappPhone: string;
+}
+
 interface CheckoutModalProps {
   items: CartItem[];
   totalCents: number;
+  defaultReceiptMode: ReceiptMode;
   onClose: () => void;
-  onCompleted: (sale: Sale) => void;
+  onCompleted: (result: CheckoutResult) => void;
 }
 
 const METHODS: { id: PaymentMethod; label: string }[] = [
@@ -16,17 +25,27 @@ const METHODS: { id: PaymentMethod; label: string }[] = [
   { id: "TRANSFER", label: "Transferencia" },
 ];
 
+const RECEIPT_MODES: { id: ReceiptMode; label: string }[] = [
+  { id: "physical", label: "Físico" },
+  { id: "pdf", label: "PDF / WhatsApp" },
+  { id: "both", label: "Ambos" },
+  { id: "none", label: "Ninguno" },
+];
+
 const QUICK_BILLS = [20, 50, 100, 200, 500];
 
 export function CheckoutModal({
   items,
   totalCents,
+  defaultReceiptMode,
   onClose,
   onCompleted,
 }: CheckoutModalProps) {
   const paidRef = useRef<HTMLInputElement>(null);
   const [method, setMethod] = useState<PaymentMethod>("CASH");
   const [amountPaidInput, setAmountPaidInput] = useState(centsToInput(totalCents));
+  const [receiptMode, setReceiptMode] = useState<ReceiptMode>(defaultReceiptMode);
+  const [whatsappPhone, setWhatsappPhone] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -49,6 +68,7 @@ export function CheckoutModal({
   const diffCents = paidCents !== null ? paidCents - totalCents : null;
   const canConfirm =
     !submitting && (method !== "CASH" || (paidCents !== null && paidCents >= totalCents));
+  const wantsPdf = receiptMode === "pdf" || receiptMode === "both";
 
   async function handleConfirm(e: React.FormEvent) {
     e.preventDefault();
@@ -67,7 +87,11 @@ export function CheckoutModal({
 
     try {
       const sale = await invoke<Sale>("create_sale", { payload });
-      onCompleted(sale);
+      onCompleted({
+        sale,
+        receiptMode,
+        whatsappPhone: whatsappPhone.trim(),
+      });
     } catch (err) {
       setError(String(err));
     } finally {
@@ -92,14 +116,14 @@ export function CheckoutModal({
           </button>
         </div>
 
-        <form onSubmit={handleConfirm} className="space-y-4 p-5">
+        <form onSubmit={handleConfirm} className="space-y-3.5 p-5">
           {error && (
             <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
               {error}
             </div>
           )}
 
-          <div className="rounded-lg bg-slate-900 px-4 py-3 text-white flex items-center justify-between">
+          <div className="flex items-center justify-between rounded-lg bg-slate-900 px-4 py-3 text-white">
             <span className="text-xs uppercase tracking-wide text-slate-300">Total a cobrar</span>
             <span className="font-mono text-2xl font-bold tabular-nums">
               {formatCurrency(totalCents)}
@@ -126,8 +150,8 @@ export function CheckoutModal({
             </div>
           </div>
 
-          {method === "CASH" && (
-            <div className="space-y-3">
+          {method === "CASH" ? (
+            <div className="space-y-2.5">
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700">Paga con ($)</label>
                 <input
@@ -138,7 +162,7 @@ export function CheckoutModal({
                   required
                   value={amountPaidInput}
                   onChange={(e) => setAmountPaidInput(e.target.value)}
-                  className="w-full rounded-md border border-slate-300 px-3 py-2 text-right font-mono text-lg font-semibold focus:border-slate-900 focus:outline-none"
+                  className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-right font-mono text-lg font-semibold focus:border-slate-900 focus:outline-none"
                 />
               </div>
 
@@ -163,7 +187,7 @@ export function CheckoutModal({
               </div>
 
               <div
-                className={`flex items-center justify-between rounded-md border px-3.5 py-2.5 ${
+                className={`flex items-center justify-between rounded-md border px-3.5 py-2 ${
                   diffCents !== null && diffCents >= 0
                     ? "border-emerald-200 bg-emerald-50 text-emerald-900"
                     : "border-red-200 bg-red-50 text-red-800"
@@ -177,9 +201,7 @@ export function CheckoutModal({
                 </span>
               </div>
             </div>
-          )}
-
-          {method !== "CASH" && (
+          ) : (
             <p className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
               Registro informativo de pago por{" "}
               <span className="font-semibold">
@@ -189,7 +211,43 @@ export function CheckoutModal({
             </p>
           )}
 
-          <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
+          {/* Receipt delivery selector */}
+          <div className="space-y-2 border-t border-slate-100 pt-3">
+            <label className="block text-xs font-medium text-slate-700">Comprobante</label>
+            <div className="grid grid-cols-4 gap-1.5">
+              {RECEIPT_MODES.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setReceiptMode(opt.id)}
+                  className={`rounded-md border px-1.5 py-1.5 text-[11px] font-semibold transition ${
+                    receiptMode === opt.id
+                      ? "border-slate-900 bg-slate-900 text-white"
+                      : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {wantsPdf && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  WhatsApp del cliente <span className="text-slate-400">(10 dígitos, opcional)</span>
+                </label>
+                <input
+                  type="tel"
+                  value={whatsappPhone}
+                  onChange={(e) => setWhatsappPhone(e.target.value)}
+                  placeholder="Ej. 5512345678"
+                  className="w-full rounded-md border border-slate-300 px-3 py-1.5 font-mono text-sm focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="flex justify-end gap-2 border-t border-slate-200 pt-3.5">
             <button
               type="button"
               onClick={onClose}

@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Product, formatCurrency, formatStock } from "../types/inventory";
-import { CartItem, PAYMENT_METHOD_LABELS, Sale } from "../types/sales";
+import { CartItem, PAYMENT_METHOD_LABELS } from "../types/sales";
 import { CashSession } from "../types/cash";
-import { normalizeSettings } from "../types/settings";
-import { CheckoutModal } from "../components/CheckoutModal";
+import { AppSettings, DEFAULT_SETTINGS, normalizeSettings } from "../types/settings";
+import { CheckoutModal, CheckoutResult } from "../components/CheckoutModal";
 import { OpenCashModal } from "../components/OpenCashModal";
 import { TicketPreviewModal } from "../components/TicketPreviewModal";
+import { PdfShareModal } from "../components/PdfShareModal";
+import { buildWhatsAppTicketMessage, generateSaleTicketPdf } from "../utils/ticketPdf";
 
 interface PosPageProps {
   onInventoryChanged?: () => void;
@@ -18,6 +20,7 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
   const [activeSession, setActiveSession] = useState<CashSession | null>(null);
   const [sessionChecked, setSessionChecked] = useState(false);
   const [openCashPrompt, setOpenCashPrompt] = useState(false);
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
 
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState<Product[]>([]);
@@ -34,6 +37,14 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     mode: "print" | "drawer";
   } | null>(null);
   const [previewSale, setPreviewSale] = useState<{ id: number; folio: string } | null>(null);
+  const [pdfShare, setPdfShare] = useState<{
+    folio: string;
+    storeName: string;
+    filePath: string;
+    copiedToClipboard: boolean;
+    clipboardError?: string | null;
+    initialPhone?: string;
+  } | null>(null);
 
   const focusSearch = useCallback(() => {
     window.requestAnimationFrame(() => {
@@ -66,6 +77,9 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
   useEffect(() => {
     checkCashSession();
     loadQuickProducts();
+    invoke<Record<string, string>>("get_settings")
+      .then((raw) => setSettings(normalizeSettings(raw)))
+      .catch(() => {});
   }, [checkCashSession, loadQuickProducts]);
 
   useEffect(() => {
@@ -102,7 +116,7 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
   // Counter keyboard shortcuts: F2 focus search, F12 checkout, Esc clear search when no modal open.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (checkoutOpen || openCashPrompt || previewSale !== null) return;
+      if (checkoutOpen || openCashPrompt || previewSale !== null || pdfShare !== null) return;
 
       if (e.key === "F2") {
         e.preventDefault();
@@ -118,7 +132,7 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [checkoutOpen, openCashPrompt, previewSale, activeSession, cart.length, focusSearch]);
+  }, [checkoutOpen, openCashPrompt, previewSale, pdfShare, activeSession, cart.length, focusSearch]);
 
   const addProductToCart = useCallback(
     (product: Product) => {
@@ -236,40 +250,93 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     [cart],
   );
 
-  async function triggerPostSaleHardware(sale: Sale) {
+  async function triggerPostSaleActions(result: CheckoutResult) {
+    const { sale, receiptMode, whatsappPhone } = result;
+    let cfg = settings;
     try {
       const raw = await invoke<Record<string, string>>("get_settings");
-      const cfg = normalizeSettings(raw);
-      const autoPrint = cfg.auto_print_sale === "true";
-      const openDrawer = cfg.open_drawer_on_cash === "true" && sale.payment_method === "CASH";
-
-      if (autoPrint) {
-        try {
-          await invoke("print_sale_ticket", { saleId: sale.id });
-          setPrinterWarning(null);
-        } catch (err) {
-          setPrinterWarning({
-            saleId: sale.id,
-            folio: sale.folio,
-            message: `Venta guardada, pero no se pudo imprimir el ticket: ${err}`,
-            mode: "print",
-          });
-        }
-      } else if (openDrawer && cfg.printer_name.trim() !== "") {
-        try {
-          await invoke("open_cash_drawer");
-          setPrinterWarning(null);
-        } catch (err) {
-          setPrinterWarning({
-            saleId: sale.id,
-            folio: sale.folio,
-            message: `Venta guardada, pero no se pudo abrir el cajón: ${err}`,
-            mode: "drawer",
-          });
-        }
-      }
+      cfg = normalizeSettings(raw);
+      setSettings(cfg);
     } catch {
-      // Never block or surface settings errors as sale failure.
+      // Keep last loaded settings if read fails.
+    }
+
+    const wantsPhysical = receiptMode === "physical" || receiptMode === "both";
+    const wantsPdf = receiptMode === "pdf" || receiptMode === "both";
+    const openDrawer = cfg.open_drawer_on_cash === "true" && sale.payment_method === "CASH";
+
+    if (wantsPhysical) {
+      try {
+        await invoke("print_sale_ticket", { saleId: sale.id });
+        setPrinterWarning(null);
+      } catch (err) {
+        setPrinterWarning({
+          saleId: sale.id,
+          folio: sale.folio,
+          message: `Venta guardada, pero no se pudo imprimir el ticket: ${err}`,
+          mode: "print",
+        });
+      }
+    } else if (openDrawer && cfg.printer_name.trim() !== "") {
+      try {
+        await invoke("open_cash_drawer");
+        setPrinterWarning(null);
+      } catch (err) {
+        setPrinterWarning({
+          saleId: sale.id,
+          folio: sale.folio,
+          message: `Venta guardada, pero no se pudo abrir el cajón: ${err}`,
+          mode: "drawer",
+        });
+      }
+    }
+
+    if (wantsPdf) {
+      try {
+        const pdfBytes = generateSaleTicketPdf(cfg, sale, sale.items);
+        const filePath = await invoke<string>("save_ticket_pdf", {
+          folio: sale.folio,
+          pdfBytes: Array.from(pdfBytes),
+        });
+
+        let copiedToClipboard = false;
+        let clipboardError: string | null = null;
+        try {
+          await invoke("copy_file_to_clipboard", { filePath });
+          copiedToClipboard = true;
+        } catch (err) {
+          clipboardError = String(err);
+        }
+
+        if (whatsappPhone) {
+          try {
+            await invoke("open_whatsapp_chat", {
+              phone: whatsappPhone,
+              message: buildWhatsAppTicketMessage(sale.folio, cfg.store_name),
+            });
+          } catch (err) {
+            clipboardError = clipboardError
+              ? `${clipboardError} · ${err}`
+              : String(err);
+          }
+        }
+
+        setPdfShare({
+          folio: sale.folio,
+          storeName: cfg.store_name,
+          filePath,
+          copiedToClipboard,
+          clipboardError,
+          initialPhone: whatsappPhone,
+        });
+      } catch (err) {
+        setPrinterWarning({
+          saleId: sale.id,
+          folio: sale.folio,
+          message: `Venta guardada, pero falló la generación/guardado del PDF: ${err}`,
+          mode: "print",
+        });
+      }
     }
   }
 
@@ -291,7 +358,8 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     }
   }
 
-  function handleSaleCompleted(sale: Sale) {
+  function handleSaleCompleted(result: CheckoutResult) {
+    const { sale } = result;
     setCheckoutOpen(false);
     setCart([]);
     setQuery("");
@@ -310,8 +378,8 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     });
     focusSearch();
 
-    // Fire printing / RJ11 drawer asynchronously so hardware faults never block the sale.
-    void triggerPostSaleHardware(sale);
+    // Fire printing, RJ11 drawer, and PDF/WhatsApp asynchronously so faults never block the sale.
+    void triggerPostSaleActions(result);
   }
 
   return (
@@ -624,6 +692,7 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
         <CheckoutModal
           items={cart}
           totalCents={totalCents}
+          defaultReceiptMode={settings.auto_print_sale === "true" ? "physical" : "none"}
           onClose={() => {
             setCheckoutOpen(false);
             focusSearch();
@@ -653,6 +722,21 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
           folio={previewSale.folio}
           onClose={() => {
             setPreviewSale(null);
+            focusSearch();
+          }}
+        />
+      )}
+
+      {pdfShare && (
+        <PdfShareModal
+          folio={pdfShare.folio}
+          storeName={pdfShare.storeName}
+          filePath={pdfShare.filePath}
+          copiedToClipboard={pdfShare.copiedToClipboard}
+          clipboardError={pdfShare.clipboardError}
+          initialPhone={pdfShare.initialPhone}
+          onClose={() => {
+            setPdfShare(null);
             focusSearch();
           }}
         />
