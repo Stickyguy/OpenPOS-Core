@@ -8,7 +8,9 @@ export function CashPage() {
   const [history, setHistory] = useState<CashSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ kind: "ok" | "warn"; text: string } | null>(null);
+  const [drawerBusy, setDrawerBusy] = useState(false);
+  const [printingSessionId, setPrintingSessionId] = useState<number | null>(null);
 
   // Open form state
   const [openingInput, setOpeningInput] = useState("0.00");
@@ -68,7 +70,7 @@ export function CashPage() {
       });
       setOpeningInput("0.00");
       setOpeningNotes("");
-      setNotice("Caja abierta correctamente.");
+      setNotice({ kind: "ok", text: "Caja abierta correctamente." });
       await loadData();
     } catch (err) {
       setError(String(err));
@@ -105,12 +107,38 @@ export function CashPage() {
           : diff > 0
             ? `Sobrante de ${formatCurrency(diff)}`
             : `Faltante de ${formatCurrency(Math.abs(diff))}`;
-      setNotice(`Corte #${closed.id} cerrado · ${diffText}.`);
+      setNotice({ kind: "ok", text: `Corte #${closed.id} cerrado · ${diffText}.` });
       await loadData();
     } catch (err) {
       setError(String(err));
     } finally {
       setClosingSaving(false);
+    }
+  }
+
+  async function handleOpenDrawer() {
+    setDrawerBusy(true);
+    setNotice(null);
+    try {
+      await invoke("open_cash_drawer");
+      setNotice({ kind: "ok", text: "Pulso de apertura enviado al cajón." });
+    } catch (err) {
+      setNotice({ kind: "warn", text: `No se pudo abrir el cajón: ${err}` });
+    } finally {
+      setDrawerBusy(false);
+    }
+  }
+
+  async function handlePrintCut(sessionId: number) {
+    setPrintingSessionId(sessionId);
+    setNotice(null);
+    try {
+      await invoke("print_cash_cut_ticket", { sessionId });
+      setNotice({ kind: "ok", text: `Ticket de corte #${sessionId} enviado a la impresora.` });
+    } catch (err) {
+      setNotice({ kind: "warn", text: `No se pudo imprimir el corte #${sessionId}: ${err}` });
+    } finally {
+      setPrintingSessionId(null);
     }
   }
 
@@ -136,13 +164,33 @@ export function CashPage() {
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={loadData}
-          className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          Actualizar
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={drawerBusy}
+            onClick={handleOpenDrawer}
+            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+          >
+            {drawerBusy ? "Abriendo..." : "Abrir cajón"}
+          </button>
+          {summary && (
+            <button
+              type="button"
+              disabled={printingSessionId === summary.session.id}
+              onClick={() => handlePrintCut(summary.session.id)}
+              className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {printingSessionId === summary.session.id ? "Imprimiendo..." : "Imprimir corte"}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={loadData}
+            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Actualizar
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -152,8 +200,14 @@ export function CashPage() {
       )}
 
       {notice && (
-        <div className="flex items-center justify-between rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-medium text-emerald-900">
-          <span>{notice}</span>
+        <div
+          className={`flex items-center justify-between rounded-md border px-4 py-2.5 text-sm font-medium ${
+            notice.kind === "ok"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+              : "border-amber-300 bg-amber-50 text-amber-950"
+          }`}
+        >
+          <span>{notice.text}</span>
           <button
             type="button"
             onClick={() => setNotice(null)}
@@ -372,12 +426,13 @@ export function CashPage() {
                 <th className="px-4 py-2.5 text-right">Contado</th>
                 <th className="px-4 py-2.5 text-right">Diferencia</th>
                 <th className="px-4 py-2.5">Notas</th>
+                <th className="px-4 py-2.5 text-right">Ticket</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {history.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
                     Todavía no hay cortes de caja cerrados.
                   </td>
                 </tr>
@@ -415,6 +470,16 @@ export function CashPage() {
                         {formatCurrency(Math.abs(diff))}
                       </td>
                       <td className="px-4 py-2 text-xs text-slate-600">{s.notes ?? "—"}</td>
+                      <td className="px-4 py-2 text-right">
+                        <button
+                          type="button"
+                          disabled={printingSessionId === s.id}
+                          onClick={() => handlePrintCut(s.id)}
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                        >
+                          {printingSessionId === s.id ? "..." : "Imprimir"}
+                        </button>
+                      </td>
                     </tr>
                   );
                 })

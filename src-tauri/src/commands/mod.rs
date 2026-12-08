@@ -1,4 +1,5 @@
 pub mod cash;
+pub mod printer;
 pub mod sales;
 
 use crate::db::VALID_MOVEMENT_TYPES;

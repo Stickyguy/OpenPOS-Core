@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { invoke } from "@tauri-apps/api/core";
 import { formatCurrency, formatStock } from "../types/inventory";
 import { PAYMENT_METHOD_LABELS, PaymentMethod, Sale, formatSaleTime } from "../types/sales";
+import { TicketPreviewModal } from "../components/TicketPreviewModal";
 
 const METHOD_BADGE: Record<PaymentMethod, string> = {
   CASH: "bg-emerald-100 text-emerald-800",
@@ -21,7 +22,9 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ kind: "ok" | "warn"; text: string } | null>(null);
+  const [previewSale, setPreviewSale] = useState<{ id: number; folio: string } | null>(null);
+  const [printingId, setPrintingId] = useState<number | null>(null);
 
   const [cancellingSale, setCancellingSale] = useState<Sale | null>(null);
   const [cancelReason, setCancelReason] = useState("");
@@ -75,13 +78,32 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
       });
       setCancellingSale(null);
       setCancelReason("");
-      setNotice(`Venta ${updated.folio} cancelada. El stock físico fue restaurado en el Kardex.`);
+      setNotice({
+        kind: "ok",
+        text: `Venta ${updated.folio} cancelada. El stock físico fue restaurado en el Kardex.`,
+      });
       await loadSales();
       onInventoryChanged?.();
     } catch (err) {
       setCancelError(String(err));
     } finally {
       setCancelSaving(false);
+    }
+  }
+
+  async function handleReprint(sale: Sale) {
+    setPrintingId(sale.id);
+    setNotice(null);
+    try {
+      await invoke("print_sale_ticket", { saleId: sale.id });
+      setNotice({ kind: "ok", text: `Ticket ${sale.folio} enviado a la impresora.` });
+    } catch (err) {
+      setNotice({
+        kind: "warn",
+        text: `No se pudo imprimir ${sale.folio}: ${err}`,
+      });
+    } finally {
+      setPrintingId(null);
     }
   }
 
@@ -164,8 +186,14 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
       )}
 
       {notice && (
-        <div className="flex items-center justify-between rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-medium text-emerald-900">
-          <span>{notice}</span>
+        <div
+          className={`flex items-center justify-between rounded-md border px-4 py-2.5 text-sm font-medium ${
+            notice.kind === "ok"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+              : "border-amber-300 bg-amber-50 text-amber-950"
+          }`}
+        >
+          <span>{notice.text}</span>
           <button
             type="button"
             onClick={() => setNotice(null)}
@@ -256,10 +284,28 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-right">
-                        <div className="inline-flex items-center gap-2">
-                          <span className="text-xs font-medium text-blue-700">
-                            {isOpen ? "Ocultar" : "Ver"}
-                          </span>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPreviewSale({ id: sale.id, folio: sale.folio });
+                            }}
+                            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                          >
+                            Vista previa
+                          </button>
+                          <button
+                            type="button"
+                            disabled={printingId === sale.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleReprint(sale);
+                            }}
+                            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                          >
+                            {printingId === sale.id ? "..." : "Reimprimir"}
+                          </button>
                           {!isCancelled && (
                             <button
                               type="button"
@@ -269,9 +315,9 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
                                 setCancelReason("");
                                 setCancelError(null);
                               }}
-                              className="rounded border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
+                              className="rounded border border-red-200 bg-white px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
                             >
-                              Cancelar venta
+                              Cancelar
                             </button>
                           )}
                         </div>
@@ -389,6 +435,14 @@ export function SalesPage({ onInventoryChanged }: SalesPageProps) {
             </form>
           </div>
         </div>
+      )}
+
+      {previewSale && (
+        <TicketPreviewModal
+          saleId={previewSale.id}
+          folio={previewSale.folio}
+          onClose={() => setPreviewSale(null)}
+        />
       )}
     </div>
   );

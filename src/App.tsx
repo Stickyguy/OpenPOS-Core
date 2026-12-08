@@ -6,8 +6,9 @@ import { InventoryPage } from "./pages/InventoryPage";
 import { SalesPage } from "./pages/SalesPage";
 import { CashPage } from "./pages/CashPage";
 import { RestockPage } from "./pages/RestockPage";
+import { SettingsPage } from "./pages/SettingsPage";
 
-type View = "pos" | "inventory" | "sales" | "cash" | "restock";
+type View = "pos" | "inventory" | "sales" | "cash" | "restock" | "settings";
 
 const NAV_ITEMS: { id: View; label: string }[] = [
   { id: "pos", label: "Punto de Venta" },
@@ -15,6 +16,7 @@ const NAV_ITEMS: { id: View; label: string }[] = [
   { id: "sales", label: "Ventas del día" },
   { id: "cash", label: "Caja" },
   { id: "restock", label: "Resurtido" },
+  { id: "settings", label: "Configuración" },
 ];
 
 export default function App() {
@@ -85,6 +87,7 @@ export default function App() {
         {view === "sales" && <SalesPage onInventoryChanged={refreshLowStockBadge} />}
         {view === "cash" && <CashPage />}
         {view === "restock" && <RestockPage />}
+        {view === "settings" && <SettingsPage />}
       </div>
     </div>
   );

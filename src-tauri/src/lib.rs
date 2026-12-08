@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod db;
 pub mod models;
+pub mod printer;
 
 use commands::DbState;
 use std::sync::Mutex;
@@ -39,6 +40,14 @@ pub fn run() {
             commands::cash::close_cash_session,
             commands::cash::get_closed_cash_sessions,
             commands::cash::get_low_stock_products,
+            commands::printer::get_settings,
+            commands::printer::save_settings,
+            commands::printer::list_printers,
+            commands::printer::print_test_ticket,
+            commands::printer::print_sale_ticket,
+            commands::printer::print_cash_cut_ticket,
+            commands::printer::open_cash_drawer,
+            commands::printer::preview_sale_ticket,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenPOS");

@@ -80,7 +80,7 @@ fn load_sale_items(conn: &Connection, sale_id: i64) -> Result<Vec<SaleItem>, Str
         .map_err(|e| format!("Error leyendo detalle de venta #{sale_id}: {e}"))
 }
 
-fn get_sale_by_id(conn: &Connection, sale_id: i64) -> Result<Sale, String> {
+pub(crate) fn get_sale_by_id(conn: &Connection, sale_id: i64) -> Result<Sale, String> {
     let mut sale = conn
         .query_row(
             "SELECT id, folio, total, payment_method, amount_paid, change_given, status,

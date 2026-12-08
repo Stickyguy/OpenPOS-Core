@@ -45,6 +45,10 @@ pub fn configure_and_migrate(conn: &Connection) -> Result<(), String> {
         migrate_v3(conn)?;
     }
 
+    if version < 4 {
+        migrate_v4(conn)?;
+    }
+
     Ok(())
 }
 
@@ -202,6 +206,32 @@ fn migrate_v3(conn: &Connection) -> Result<(), String> {
         ",
     )
     .map_err(|e| format!("Error finalizando migración v3: {e}"))?;
+
+    Ok(())
+}
+
+fn migrate_v4(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS settings (
+            key        TEXT PRIMARY KEY,
+            value      TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('store_name', 'Mi Papelería');
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('store_address', '');
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('store_phone', '');
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('ticket_footer', '¡Gracias por su compra!');
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('printer_name', '');
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('paper_width', '58');
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_print_sale', 'false');
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('open_drawer_on_cash', 'true');
+
+        PRAGMA user_version = 4;
+        ",
+    )
+    .map_err(|e| format!("Error ejecutando migración v4 (settings): {e}"))?;
 
     Ok(())
 }

@@ -3,8 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { Product, formatCurrency, formatStock } from "../types/inventory";
 import { CartItem, PAYMENT_METHOD_LABELS, Sale } from "../types/sales";
 import { CashSession } from "../types/cash";
+import { normalizeSettings } from "../types/settings";
 import { CheckoutModal } from "../components/CheckoutModal";
 import { OpenCashModal } from "../components/OpenCashModal";
+import { TicketPreviewModal } from "../components/TicketPreviewModal";
 
 interface PosPageProps {
   onInventoryChanged?: () => void;
@@ -25,6 +27,13 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
 
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [notice, setNotice] = useState<{ kind: "error" | "success"; text: string } | null>(null);
+  const [printerWarning, setPrinterWarning] = useState<{
+    saleId: number;
+    folio: string;
+    message: string;
+    mode: "print" | "drawer";
+  } | null>(null);
+  const [previewSale, setPreviewSale] = useState<{ id: number; folio: string } | null>(null);
 
   const focusSearch = useCallback(() => {
     window.requestAnimationFrame(() => {
@@ -93,7 +102,7 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
   // Counter keyboard shortcuts: F2 focus search, F12 checkout, Esc clear search when no modal open.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (checkoutOpen || openCashPrompt) return;
+      if (checkoutOpen || openCashPrompt || previewSale !== null) return;
 
       if (e.key === "F2") {
         e.preventDefault();
@@ -109,7 +118,7 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [checkoutOpen, openCashPrompt, activeSession, cart.length, focusSearch]);
+  }, [checkoutOpen, openCashPrompt, previewSale, activeSession, cart.length, focusSearch]);
 
   const addProductToCart = useCallback(
     (product: Product) => {
@@ -227,11 +236,67 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     [cart],
   );
 
+  async function triggerPostSaleHardware(sale: Sale) {
+    try {
+      const raw = await invoke<Record<string, string>>("get_settings");
+      const cfg = normalizeSettings(raw);
+      const autoPrint = cfg.auto_print_sale === "true";
+      const openDrawer = cfg.open_drawer_on_cash === "true" && sale.payment_method === "CASH";
+
+      if (autoPrint) {
+        try {
+          await invoke("print_sale_ticket", { saleId: sale.id });
+          setPrinterWarning(null);
+        } catch (err) {
+          setPrinterWarning({
+            saleId: sale.id,
+            folio: sale.folio,
+            message: `Venta guardada, pero no se pudo imprimir el ticket: ${err}`,
+            mode: "print",
+          });
+        }
+      } else if (openDrawer && cfg.printer_name.trim() !== "") {
+        try {
+          await invoke("open_cash_drawer");
+          setPrinterWarning(null);
+        } catch (err) {
+          setPrinterWarning({
+            saleId: sale.id,
+            folio: sale.folio,
+            message: `Venta guardada, pero no se pudo abrir el cajón: ${err}`,
+            mode: "drawer",
+          });
+        }
+      }
+    } catch {
+      // Never block or surface settings errors as sale failure.
+    }
+  }
+
+  async function retryPrinterAction() {
+    if (!printerWarning) return;
+    const current = printerWarning;
+    try {
+      if (current.mode === "print") {
+        await invoke("print_sale_ticket", { saleId: current.saleId });
+      } else {
+        await invoke("open_cash_drawer");
+      }
+      setPrinterWarning(null);
+    } catch (err) {
+      setPrinterWarning({
+        ...current,
+        message: `Error al reintentar: ${err}`,
+      });
+    }
+  }
+
   function handleSaleCompleted(sale: Sale) {
     setCheckoutOpen(false);
     setCart([]);
     setQuery("");
     setSuggestions([]);
+    setPrinterWarning(null);
     loadQuickProducts();
     onInventoryChanged?.();
 
@@ -244,6 +309,9 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
       text: `Venta ${sale.folio} registrada (${PAYMENT_METHOD_LABELS[sale.payment_method]}) · Total: ${formatCurrency(sale.total)}${changeNote}`,
     });
     focusSearch();
+
+    // Fire printing / RJ11 drawer asynchronously so hardware faults never block the sale.
+    void triggerPostSaleHardware(sale);
   }
 
   return (
@@ -260,6 +328,37 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
           >
             Abrir caja ahora
           </button>
+        </div>
+      )}
+
+      {printerWarning && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-950">
+          <span>{printerWarning.message}</span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={retryPrinterAction}
+              className="rounded bg-amber-900 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-800"
+            >
+              {printerWarning.mode === "print" ? "Reintentar impresión" : "Reintentar cajón"}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setPreviewSale({ id: printerWarning.saleId, folio: printerWarning.folio })
+              }
+              className="rounded border border-amber-400 bg-white px-2.5 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100"
+            >
+              Vista previa
+            </button>
+            <button
+              type="button"
+              onClick={() => setPrinterWarning(null)}
+              className="rounded px-1.5 py-0.5 opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
+          </div>
         </div>
       )}
 
@@ -545,6 +644,17 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
             focusSearch();
           }}
           onDismiss={() => setOpenCashPrompt(false)}
+        />
+      )}
+
+      {previewSale && (
+        <TicketPreviewModal
+          saleId={previewSale.id}
+          folio={previewSale.folio}
+          onClose={() => {
+            setPreviewSale(null);
+            focusSearch();
+          }}
         />
       )}
     </div>
