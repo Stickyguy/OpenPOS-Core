@@ -49,6 +49,10 @@ pub fn configure_and_migrate(conn: &Connection) -> Result<(), String> {
         migrate_v4(conn)?;
     }
 
+    if version < 5 {
+        migrate_v5(conn)?;
+    }
+
     Ok(())
 }
 
@@ -232,6 +236,51 @@ fn migrate_v4(conn: &Connection) -> Result<(), String> {
         ",
     )
     .map_err(|e| format!("Error ejecutando migración v4 (settings): {e}"))?;
+
+    Ok(())
+}
+
+fn migrate_v5(conn: &Connection) -> Result<(), String> {
+    if !has_column(conn, "products", "wholesale_min_qty")? {
+        conn.execute_batch("ALTER TABLE products ADD COLUMN wholesale_min_qty REAL;")
+            .map_err(|e| format!("Error agregando products.wholesale_min_qty: {e}"))?;
+    }
+    if !has_column(conn, "products", "wholesale_price")? {
+        conn.execute_batch("ALTER TABLE products ADD COLUMN wholesale_price INTEGER;")
+            .map_err(|e| format!("Error agregando products.wholesale_price: {e}"))?;
+    }
+
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS held_carts (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            folio         TEXT NOT NULL UNIQUE,
+            cart_type     TEXT NOT NULL CHECK (cart_type IN ('HOLD', 'QUOTE')),
+            customer_name TEXT,
+            notes         TEXT,
+            total         INTEGER NOT NULL CHECK (total >= 0),
+            created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            expires_at    TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS held_cart_items (
+            id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+            held_cart_id          INTEGER NOT NULL REFERENCES held_carts(id) ON DELETE CASCADE,
+            product_id            INTEGER NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+            product_name_snapshot TEXT NOT NULL,
+            quantity              REAL NOT NULL CHECK (quantity > 0),
+            unit_price            INTEGER NOT NULL CHECK (unit_price >= 0),
+            is_wholesale          INTEGER NOT NULL DEFAULT 0 CHECK (is_wholesale IN (0, 1)),
+            subtotal              INTEGER NOT NULL CHECK (subtotal >= 0)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_held_carts_type ON held_carts(cart_type);
+        CREATE INDEX IF NOT EXISTS idx_held_cart_items_cart_id ON held_cart_items(held_cart_id);
+
+        PRAGMA user_version = 5;
+        ",
+    )
+    .map_err(|e| format!("Error ejecutando migración v5 (mayoreo y carritos en espera): {e}"))?;
 
     Ok(())
 }

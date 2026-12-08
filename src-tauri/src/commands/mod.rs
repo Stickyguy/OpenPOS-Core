@@ -1,4 +1,5 @@
 pub mod cash;
+pub mod held_carts;
 pub mod pdf_ticket;
 pub mod printer;
 pub mod sales;
@@ -26,6 +27,20 @@ fn normalize_barcode(barcode: Option<String>) -> Option<String> {
     })
 }
 
+pub(crate) fn effective_unit_price(
+    sale_price: i64,
+    wholesale_min_qty: Option<f64>,
+    wholesale_price: Option<i64>,
+    quantity: f64,
+) -> (i64, bool) {
+    if let (Some(min_qty), Some(w_price)) = (wholesale_min_qty, wholesale_price) {
+        if min_qty > 0.0 && quantity + 1e-9 >= min_qty {
+            return (w_price, true);
+        }
+    }
+    (sale_price, false)
+}
+
 pub(crate) fn map_product_row(row: &Row) -> rusqlite::Result<Product> {
     Ok(Product {
         id: row.get(0)?,
@@ -36,6 +51,8 @@ pub(crate) fn map_product_row(row: &Row) -> rusqlite::Result<Product> {
         category_name: row.get(5)?,
         cost_price: row.get(6)?,
         sale_price: row.get(7)?,
+        wholesale_min_qty: row.get(14)?,
+        wholesale_price: row.get(15)?,
         stock: row.get(8)?,
         min_stock: row.get(9)?,
         is_service: row.get::<_, i64>(10)? != 0,
@@ -49,7 +66,8 @@ pub(crate) const PRODUCT_SELECT: &str = "
     SELECT
         p.id, p.barcode, p.sku, p.name, p.category_id, c.name,
         p.cost_price, p.sale_price, p.stock, p.min_stock,
-        p.is_service, p.is_active, p.created_at, p.updated_at
+        p.is_service, p.is_active, p.created_at, p.updated_at,
+        p.wholesale_min_qty, p.wholesale_price
     FROM products p
     LEFT JOIN categories c ON c.id = p.category_id
 ";
@@ -75,6 +93,28 @@ fn validate_product_payload(payload: &ProductPayload) -> Result<(), String> {
     if let Some(stock) = payload.stock {
         if !stock.is_finite() || stock < 0.0 {
             return Err("El stock inicial debe ser un número mayor o igual a 0".into());
+        }
+    }
+    match (payload.wholesale_min_qty, payload.wholesale_price) {
+        (Some(min_qty), Some(w_price)) => {
+            if !min_qty.is_finite() || min_qty <= 0.0 {
+                return Err("La cantidad mínima de mayoreo debe ser mayor a 0".into());
+            }
+            if w_price < 0 {
+                return Err("El precio de mayoreo no puede ser negativo".into());
+            }
+            if w_price > payload.sale_price {
+                return Err(
+                    "El precio de mayoreo debe ser menor o igual al precio de venta normal".into(),
+                );
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(
+                "Para configurar mayoreo debes llenar tanto la cantidad mínima como el precio"
+                    .into(),
+            );
         }
     }
     Ok(())
@@ -207,13 +247,18 @@ pub(crate) fn insert_product(
         round_stock(payload.min_stock)
     };
 
+    let wholesale_min_qty = payload.wholesale_min_qty.map(round_stock);
+
     let tx = conn
         .transaction()
         .map_err(|e| format!("Error iniciando transacción: {e}"))?;
 
     tx.execute(
-        "INSERT INTO products (barcode, sku, name, category_id, cost_price, sale_price, stock, min_stock, is_service)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO products (
+            barcode, sku, name, category_id, cost_price, sale_price,
+            stock, min_stock, is_service, wholesale_min_qty, wholesale_price
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             barcode,
             sku,
@@ -224,6 +269,8 @@ pub(crate) fn insert_product(
             initial_stock,
             min_stock,
             payload.is_service as i64,
+            wholesale_min_qty,
+            payload.wholesale_price,
         ],
     )
     .map_err(|e| map_sqlite_err(e, "Error creando producto"))?;
@@ -262,6 +309,8 @@ pub(crate) fn modify_product(
         round_stock(payload.min_stock)
     };
 
+    let wholesale_min_qty = payload.wholesale_min_qty.map(round_stock);
+
     let affected = conn
         .execute(
             "UPDATE products
@@ -274,8 +323,10 @@ pub(crate) fn modify_product(
                  min_stock = ?7,
                  is_service = ?8,
                  stock = CASE WHEN ?8 = 1 THEN 0 ELSE stock END,
+                 wholesale_min_qty = ?9,
+                 wholesale_price = ?10,
                  updated_at = datetime('now')
-             WHERE id = ?9",
+             WHERE id = ?11",
             params![
                 barcode,
                 sku,
@@ -285,6 +336,8 @@ pub(crate) fn modify_product(
                 payload.sale_price,
                 min_stock,
                 payload.is_service as i64,
+                wholesale_min_qty,
+                payload.wholesale_price,
                 id,
             ],
         )
@@ -522,6 +575,8 @@ mod tests {
             category_id: Some(1),
             cost_price: 500,
             sale_price: 1000,
+            wholesale_min_qty: None,
+            wholesale_price: None,
             stock: Some(10.0),
             min_stock: 3.0,
             is_service,

@@ -1,4 +1,4 @@
-use crate::commands::{map_product_row, round_stock, DbState, PRODUCT_SELECT};
+use crate::commands::{effective_unit_price, map_product_row, round_stock, DbState, PRODUCT_SELECT};
 use crate::db::VALID_PAYMENT_METHODS;
 use crate::models::{CreateSalePayload, Product, Sale, SaleItem};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -24,7 +24,8 @@ pub(crate) fn query_quick_access_products(conn: &Connection) -> Result<Vec<Produ
         SELECT
             p.id, p.barcode, p.sku, p.name, p.category_id, c.name,
             p.cost_price, p.sale_price, p.stock, p.min_stock,
-            p.is_service, p.is_active, p.created_at, p.updated_at
+            p.is_service, p.is_active, p.created_at, p.updated_at,
+            p.wholesale_min_qty, p.wholesale_price
         FROM products p
         LEFT JOIN categories c ON c.id = p.category_id
         LEFT JOIN (
@@ -170,16 +171,28 @@ pub(crate) fn process_sale(
     let mut total: i64 = 0;
 
     for (product_id, qty) in merged {
-        let row: Option<(String, i64, f64, i64, i64)> = tx
+        let row: Option<(String, i64, Option<f64>, Option<i64>, f64, i64, i64)> = tx
             .query_row(
-                "SELECT name, sale_price, stock, is_service, is_active FROM products WHERE id = ?1",
+                "SELECT name, sale_price, wholesale_min_qty, wholesale_price, stock, is_service, is_active
+                 FROM products
+                 WHERE id = ?1",
                 params![product_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| format!("Error consultando producto #{product_id}: {e}"))?;
 
-        let (name, sale_price, stock, is_service_int, is_active_int) =
+        let (name, sale_price, wholesale_min_qty, wholesale_price, stock, is_service_int, is_active_int) =
             row.ok_or_else(|| format!("Producto #{product_id} no encontrado"))?;
 
         if is_active_int == 0 {
@@ -193,7 +206,9 @@ pub(crate) fn process_sale(
             ));
         }
 
-        let subtotal = (qty * sale_price as f64).round() as i64;
+        let (unit_price, _is_wholesale) =
+            effective_unit_price(sale_price, wholesale_min_qty, wholesale_price, qty);
+        let subtotal = (qty * unit_price as f64).round() as i64;
         total = total
             .checked_add(subtotal)
             .ok_or_else(|| "El total de la venta excede el límite permitido".to_string())?;
@@ -202,7 +217,7 @@ pub(crate) fn process_sale(
             product_id,
             name,
             quantity: qty,
-            unit_price: sale_price,
+            unit_price,
             subtotal,
             previous_stock: stock,
             is_service,
@@ -537,6 +552,8 @@ mod tests {
                 category_id: Some(1),
                 cost_price: sale_price / 2,
                 sale_price,
+                wholesale_min_qty: None,
+                wholesale_price: None,
                 stock: Some(stock),
                 min_stock: 2.0,
                 is_service,

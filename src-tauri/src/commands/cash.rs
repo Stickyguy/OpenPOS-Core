@@ -324,6 +324,8 @@ mod tests {
                 category_id: Some(1),
                 cost_price: price / 2,
                 sale_price: price,
+                wholesale_min_qty: None,
+                wholesale_price: None,
                 stock: Some(stock),
                 min_stock,
                 is_service,

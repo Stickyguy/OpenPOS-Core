@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Product, formatCurrency, formatStock } from "../types/inventory";
+import { Product, formatCurrency, formatStock, getEffectiveUnitPrice } from "../types/inventory";
 import { CartItem, PAYMENT_METHOD_LABELS } from "../types/sales";
 import { CashSession } from "../types/cash";
+import { HeldCart } from "../types/heldCarts";
 import { AppSettings, DEFAULT_SETTINGS, normalizeSettings } from "../types/settings";
 import { CheckoutModal, CheckoutResult } from "../components/CheckoutModal";
 import { OpenCashModal } from "../components/OpenCashModal";
 import { TicketPreviewModal } from "../components/TicketPreviewModal";
 import { PdfShareModal } from "../components/PdfShareModal";
-import { buildWhatsAppTicketMessage, generateSaleTicketPdf } from "../utils/ticketPdf";
+import { HeldCartsModal } from "../components/HeldCartsModal";
+import { SaveQuoteModal } from "../components/SaveQuoteModal";
+import {
+  buildWhatsAppQuoteMessage,
+  buildWhatsAppTicketMessage,
+  generateQuotePdf,
+  generateSaleTicketPdf,
+} from "../utils/ticketPdf";
 
 interface PosPageProps {
   onInventoryChanged?: () => void;
@@ -37,6 +45,9 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     mode: "print" | "drawer";
   } | null>(null);
   const [previewSale, setPreviewSale] = useState<{ id: number; folio: string } | null>(null);
+  const [heldCarts, setHeldCarts] = useState<HeldCart[]>([]);
+  const [heldModalOpen, setHeldModalOpen] = useState(false);
+  const [quoteModalOpen, setQuoteModalOpen] = useState(false);
   const [pdfShare, setPdfShare] = useState<{
     folio: string;
     storeName: string;
@@ -44,6 +55,8 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     copiedToClipboard: boolean;
     clipboardError?: string | null;
     initialPhone?: string;
+    title?: string;
+    customMessage?: string;
   } | null>(null);
 
   const focusSearch = useCallback(() => {
@@ -74,13 +87,23 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     }
   }, []);
 
+  const loadHeldCarts = useCallback(async () => {
+    try {
+      const list = await invoke<HeldCart[]>("get_held_carts", { cartType: null });
+      setHeldCarts(list);
+    } catch {
+      // Non-blocking badge refresh.
+    }
+  }, []);
+
   useEffect(() => {
     checkCashSession();
     loadQuickProducts();
+    loadHeldCarts();
     invoke<Record<string, string>>("get_settings")
       .then((raw) => setSettings(normalizeSettings(raw)))
       .catch(() => {});
-  }, [checkCashSession, loadQuickProducts]);
+  }, [checkCashSession, loadQuickProducts, loadHeldCarts]);
 
   useEffect(() => {
     if (sessionChecked && activeSession && !openCashPrompt) {
@@ -113,14 +136,50 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  // Counter keyboard shortcuts: F2 focus search, F12 checkout, Esc clear search when no modal open.
+  const handleHoldCart = useCallback(async () => {
+    if (cart.length === 0) return;
+    setNotice(null);
+    try {
+      const saved = await invoke<HeldCart>("save_held_cart", {
+        cartType: "HOLD",
+        customerName: null,
+        notes: null,
+        items: cart.map((i) => ({ product_id: i.product.id, quantity: i.quantity })),
+      });
+      setCart([]);
+      setQuery("");
+      setSuggestions([]);
+      loadHeldCarts();
+      setNotice({
+        kind: "success",
+        text: `Venta pausada (${saved.folio}). Retómala desde "En espera / Cotizaciones".`,
+      });
+      focusSearch();
+    } catch (err) {
+      setNotice({ kind: "error", text: String(err) });
+    }
+  }, [cart, loadHeldCarts, focusSearch]);
+
+  // Counter keyboard shortcuts: F2 focus search, F8 hold cart, F12 checkout, Esc clear search.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (checkoutOpen || openCashPrompt || previewSale !== null || pdfShare !== null) return;
+      if (
+        checkoutOpen ||
+        openCashPrompt ||
+        previewSale !== null ||
+        pdfShare !== null ||
+        heldModalOpen ||
+        quoteModalOpen
+      ) {
+        return;
+      }
 
       if (e.key === "F2") {
         e.preventDefault();
         focusSearch();
+      } else if (e.key === "F8") {
+        e.preventDefault();
+        void handleHoldCart();
       } else if (e.key === "F12") {
         e.preventDefault();
         if (!activeSession) {
@@ -132,7 +191,18 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [checkoutOpen, openCashPrompt, previewSale, pdfShare, activeSession, cart.length, focusSearch]);
+  }, [
+    checkoutOpen,
+    openCashPrompt,
+    previewSale,
+    pdfShare,
+    heldModalOpen,
+    quoteModalOpen,
+    activeSession,
+    cart.length,
+    focusSearch,
+    handleHoldCart,
+  ]);
 
   const addProductToCart = useCallback(
     (product: Product) => {
@@ -238,12 +308,112 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
 
   const totalCents = useMemo(
     () =>
-      cart.reduce(
-        (sum, item) => sum + Math.round(item.quantity * item.product.sale_price),
-        0,
-      ),
+      cart.reduce((sum, item) => {
+        const { unitPrice } = getEffectiveUnitPrice(item.product, item.quantity);
+        return sum + Math.round(item.quantity * unitPrice);
+      }, 0),
     [cart],
   );
+
+  async function shareQuoteAsPdf(quote: HeldCart) {
+    let cfg = settings;
+    try {
+      const raw = await invoke<Record<string, string>>("get_settings");
+      cfg = normalizeSettings(raw);
+      setSettings(cfg);
+    } catch {
+      // Keep last loaded settings.
+    }
+
+    try {
+      const pdfBytes = generateQuotePdf(cfg, quote, quote.items);
+      const filePath = await invoke<string>("save_ticket_pdf", {
+        folio: quote.folio,
+        pdfBytes: Array.from(pdfBytes),
+      });
+
+      let copiedToClipboard = false;
+      let clipboardError: string | null = null;
+      try {
+        await invoke("copy_file_to_clipboard", { filePath });
+        copiedToClipboard = true;
+      } catch (err) {
+        clipboardError = String(err);
+      }
+
+      setHeldModalOpen(false);
+      setPdfShare({
+        folio: quote.folio,
+        storeName: cfg.store_name,
+        filePath,
+        copiedToClipboard,
+        clipboardError,
+        title: `Cotización PDF — ${quote.folio}`,
+        customMessage: buildWhatsAppQuoteMessage(quote.folio, cfg.store_name, quote.customer_name),
+      });
+    } catch (err) {
+      setNotice({ kind: "error", text: `Error generando PDF de cotización: ${err}` });
+    }
+  }
+
+  async function handleResumeHeldCart(held: HeldCart) {
+    setNotice(null);
+    try {
+      const activeProducts = await invoke<Product[]>("get_products", {
+        search: null,
+        includeInactive: false,
+      });
+      const byId = new Map(activeProducts.map((p) => [p.id, p]));
+
+      const resumed: CartItem[] = [];
+      const skipped: string[] = [];
+
+      for (const item of held.items) {
+        const live = byId.get(item.product_id);
+        if (!live) {
+          skipped.push(item.product_name_snapshot);
+          continue;
+        }
+        resumed.push({ product: live, quantity: item.quantity });
+      }
+
+      if (resumed.length === 0) {
+        setNotice({
+          kind: "error",
+          text: "Ningún producto de ese carrito sigue activo en el inventario.",
+        });
+        return;
+      }
+
+      setCart(resumed);
+      setHeldModalOpen(false);
+
+      // Paused sales are removed upon resuming; quotes stay saved so they can be reused.
+      if (held.cart_type === "HOLD") {
+        await invoke("delete_held_cart", { id: held.id });
+        loadHeldCarts();
+      }
+
+      const skippedNote =
+        skipped.length > 0 ? ` (omitidos por baja: ${skipped.join(", ")})` : "";
+      setNotice({
+        kind: "success",
+        text: `${held.folio} cargado en el carrito con precios vigentes.${skippedNote}`,
+      });
+      focusSearch();
+    } catch (err) {
+      setNotice({ kind: "error", text: String(err) });
+    }
+  }
+
+  async function handleDeleteHeldCart(id: number) {
+    try {
+      await invoke("delete_held_cart", { id });
+      loadHeldCarts();
+    } catch (err) {
+      setNotice({ kind: "error", text: String(err) });
+    }
+  }
 
   const totalUnits = useMemo(
     () => cart.reduce((sum, item) => sum + item.quantity, 0),
@@ -452,61 +622,82 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-4">
         {/* Left column: Barcode / search capture + Quick access grid */}
         <section className="col-span-7 flex min-h-0 flex-col gap-3">
-          <div className="relative">
-            <input
-              ref={searchRef}
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={handleSearchKeyDown}
-              placeholder="Escanea código de barras (Enter) o busca por nombre / SKU... (F2)"
-              className="w-full rounded-lg border-2 border-slate-300 bg-white px-4 py-2.5 text-sm font-medium shadow-xs focus:border-slate-900 focus:outline-none"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => {
-                  setQuery("");
-                  setSuggestions([]);
-                  focusSearch();
-                }}
-                className="absolute right-3 top-1/2 -translate-y-1/2 rounded px-1.5 py-0.5 text-xs text-slate-500 hover:bg-slate-100"
-              >
-                Esc
-              </button>
-            )}
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <input
+                ref={searchRef}
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={handleSearchKeyDown}
+                placeholder="Escanea código de barras (Enter) o busca por nombre / SKU... (F2)"
+                className="w-full rounded-lg border-2 border-slate-300 bg-white px-4 py-2.5 text-sm font-medium shadow-xs focus:border-slate-900 focus:outline-none"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    setSuggestions([]);
+                    focusSearch();
+                  }}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 rounded px-1.5 py-0.5 text-xs text-slate-500 hover:bg-slate-100"
+                >
+                  Esc
+                </button>
+              )}
 
-            {suggestions.length > 0 && (
-              <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-72 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
-                {suggestions.map((p, idx) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      addProductToCart(p);
-                      setQuery("");
-                      setSuggestions([]);
-                      focusSearch();
-                    }}
-                    className={`flex w-full items-center justify-between px-3.5 py-2 text-left text-sm ${
-                      idx === activeSuggestion ? "bg-slate-100" : "hover:bg-slate-50"
-                    }`}
-                  >
-                    <div className="min-w-0 pr-3">
-                      <div className="truncate font-medium text-slate-900">{p.name}</div>
-                      <div className="font-mono text-xs text-slate-500">
-                        {p.barcode ?? p.sku ?? "Sin código"} ·{" "}
-                        {p.is_service ? "Servicio" : `Stock: ${formatStock(p.stock)}`}
+              {suggestions.length > 0 && (
+                <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-72 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
+                  {suggestions.map((p, idx) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        addProductToCart(p);
+                        setQuery("");
+                        setSuggestions([]);
+                        focusSearch();
+                      }}
+                      className={`flex w-full items-center justify-between px-3.5 py-2 text-left text-sm ${
+                        idx === activeSuggestion ? "bg-slate-100" : "hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="min-w-0 pr-3">
+                        <div className="truncate font-medium text-slate-900">{p.name}</div>
+                        <div className="font-mono text-xs text-slate-500">
+                          {p.barcode ?? p.sku ?? "Sin código"} ·{" "}
+                          {p.is_service ? "Servicio" : `Stock: ${formatStock(p.stock)}`}
+                          {p.wholesale_min_qty !== null && p.wholesale_price !== null
+                            ? ` · Mayoreo ${formatStock(p.wholesale_min_qty)}+: ${formatCurrency(p.wholesale_price)}`
+                            : ""}
+                        </div>
                       </div>
-                    </div>
-                    <span className="shrink-0 font-mono font-semibold text-slate-900">
-                      {formatCurrency(p.sale_price)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
+                      <span className="shrink-0 font-mono font-semibold text-slate-900">
+                        {formatCurrency(p.sale_price)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                loadHeldCarts();
+                setHeldModalOpen(true);
+              }}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-xs font-semibold text-slate-800 shadow-xs hover:bg-slate-50"
+            >
+              <span>En espera / Cotizaciones</span>
+              {heldCarts.length > 0 && (
+                <span className="rounded-full bg-amber-500 px-1.5 py-0.2 text-[11px] font-bold text-white">
+                  {heldCarts.length}
+                </span>
+              )}
+            </button>
           </div>
 
           <div className="flex min-h-0 flex-1 flex-col rounded-lg border border-slate-200 bg-white p-3.5 shadow-xs">
@@ -594,15 +785,33 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
               </div>
             ) : (
               cart.map((item) => {
-                const lineSubtotal = Math.round(item.quantity * item.product.sale_price);
+                const { unitPrice, isWholesale } = getEffectiveUnitPrice(
+                  item.product,
+                  item.quantity,
+                );
+                const lineSubtotal = Math.round(item.quantity * unitPrice);
                 return (
                   <div key={item.product.id} className="flex items-center gap-2 py-2.5">
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-medium text-slate-900">
-                        {item.product.name}
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-sm font-medium text-slate-900">
+                          {item.product.name}
+                        </span>
+                        {isWholesale && (
+                          <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.2 text-[10px] font-bold text-emerald-800">
+                            Mayoreo
+                          </span>
+                        )}
                       </div>
-                      <div className="font-mono text-xs text-slate-500">
-                        {formatCurrency(item.product.sale_price)} c/u
+                      <div className="flex items-center gap-1.5 font-mono text-xs text-slate-500">
+                        {isWholesale && (
+                          <span className="line-through text-slate-400">
+                            {formatCurrency(item.product.sale_price)}
+                          </span>
+                        )}
+                        <span className={isWholesale ? "font-semibold text-emerald-700" : ""}>
+                          {formatCurrency(unitPrice)} c/u
+                        </span>
                       </div>
                     </div>
 
@@ -656,12 +865,31 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
             )}
           </div>
 
-          <div className="border-t border-slate-200 bg-slate-50 p-4 space-y-3">
+          <div className="border-t border-slate-200 bg-slate-50 p-4 space-y-2.5">
             <div className="flex items-baseline justify-between">
               <span className="text-sm font-medium text-slate-600">TOTAL</span>
               <span className="font-mono text-3xl font-bold tracking-tight tabular-nums text-slate-900">
                 {formatCurrency(totalCents)}
               </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={cart.length === 0}
+                onClick={() => void handleHoldCart()}
+                className="rounded-md border border-slate-300 bg-white py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40"
+              >
+                Pausar <span className="ml-1 text-[10px] font-normal text-slate-400">F8</span>
+              </button>
+              <button
+                type="button"
+                disabled={cart.length === 0}
+                onClick={() => setQuoteModalOpen(true)}
+                className="rounded-md border border-blue-300 bg-blue-50 py-1.5 text-xs font-semibold text-blue-900 hover:bg-blue-100 disabled:opacity-40"
+              >
+                Cotizar
+              </button>
             </div>
 
             <button
@@ -735,9 +963,51 @@ export function PosPage({ onInventoryChanged }: PosPageProps) {
           copiedToClipboard={pdfShare.copiedToClipboard}
           clipboardError={pdfShare.clipboardError}
           initialPhone={pdfShare.initialPhone}
+          title={pdfShare.title}
+          customMessage={pdfShare.customMessage}
           onClose={() => {
             setPdfShare(null);
             focusSearch();
+          }}
+        />
+      )}
+
+      {heldModalOpen && (
+        <HeldCartsModal
+          carts={heldCarts}
+          onClose={() => {
+            setHeldModalOpen(false);
+            focusSearch();
+          }}
+          onResume={(held) => void handleResumeHeldCart(held)}
+          onShareQuotePdf={(quote) => void shareQuoteAsPdf(quote)}
+          onDelete={(id) => void handleDeleteHeldCart(id)}
+        />
+      )}
+
+      {quoteModalOpen && (
+        <SaveQuoteModal
+          items={cart}
+          totalCents={totalCents}
+          onClose={() => {
+            setQuoteModalOpen(false);
+            focusSearch();
+          }}
+          onSaved={(quote, sharePdf) => {
+            setQuoteModalOpen(false);
+            setCart([]);
+            setQuery("");
+            setSuggestions([]);
+            loadHeldCarts();
+            setNotice({
+              kind: "success",
+              text: `Cotización ${quote.folio} guardada sin afectar inventario.`,
+            });
+            if (sharePdf) {
+              void shareQuoteAsPdf(quote);
+            } else {
+              focusSearch();
+            }
           }}
         />
       )}

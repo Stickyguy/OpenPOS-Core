@@ -52,6 +52,9 @@ pub fn run() {
             commands::pdf_ticket::copy_file_to_clipboard,
             commands::pdf_ticket::reveal_file_in_explorer,
             commands::pdf_ticket::open_whatsapp_chat,
+            commands::held_carts::save_held_cart,
+            commands::held_carts::get_held_carts,
+            commands::held_carts::delete_held_cart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenPOS");

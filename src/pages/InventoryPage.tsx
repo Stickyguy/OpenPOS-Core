@@ -252,7 +252,12 @@ export function InventoryPage({ onInventoryChanged }: InventoryPageProps) {
                       </td>
 
                       <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums text-slate-900">
-                        {formatCurrency(p.sale_price)}
+                        <div>{formatCurrency(p.sale_price)}</div>
+                        {p.wholesale_min_qty !== null && p.wholesale_price !== null && (
+                          <div className="text-[11px] font-medium text-emerald-700">
+                            {formatStock(p.wholesale_min_qty)}+: {formatCurrency(p.wholesale_price)}
+                          </div>
+                        )}
                       </td>
 
                       <td className="px-4 py-2.5 text-right font-mono tabular-nums">

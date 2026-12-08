@@ -73,7 +73,7 @@ export default function App() {
 
           <div className="hidden text-[11px] text-slate-400 lg:block">
             {view === "pos"
-              ? "F2 Buscar · F12 Cobrar · Esc Limpiar/Cerrar"
+              ? "F2 Buscar · F8 Pausar · F12 Cobrar · Esc Limpiar/Cerrar"
               : view === "inventory"
                 ? "F2 Nuevo producto · Ctrl+K Buscar"
                 : "Offline-First · SQLite Local"}

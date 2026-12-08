@@ -9,6 +9,8 @@ interface PdfShareModalProps {
   copiedToClipboard: boolean;
   clipboardError?: string | null;
   initialPhone?: string;
+  title?: string;
+  customMessage?: string;
   onClose: () => void;
 }
 
@@ -19,6 +21,8 @@ export function PdfShareModal({
   copiedToClipboard,
   clipboardError,
   initialPhone = "",
+  title,
+  customMessage,
   onClose,
 }: PdfShareModalProps) {
   const phoneRef = useRef<HTMLInputElement>(null);
@@ -43,7 +47,7 @@ export function PdfShareModal({
     try {
       await invoke("open_whatsapp_chat", {
         phone: phone.trim(),
-        message: buildWhatsAppTicketMessage(folio, storeName),
+        message: customMessage ?? buildWhatsAppTicketMessage(folio, storeName),
       });
     } catch (err) {
       setActionError(String(err));
@@ -77,7 +81,9 @@ export function PdfShareModal({
       <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Ticket PDF — {folio}</h2>
+            <h2 className="text-base font-semibold text-slate-900">
+              {title ?? `Ticket PDF — ${folio}`}
+            </h2>
             <p className="text-xs text-slate-500">Envío rápido por WhatsApp</p>
           </div>
           <button

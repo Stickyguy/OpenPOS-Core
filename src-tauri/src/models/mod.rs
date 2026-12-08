@@ -19,6 +19,9 @@ pub struct Product {
     pub cost_price: i64,
     /// Price in centavos (e.g. 1800 = $18.00)
     pub sale_price: i64,
+    pub wholesale_min_qty: Option<f64>,
+    /// Wholesale unit price in centavos when quantity >= wholesale_min_qty
+    pub wholesale_price: Option<i64>,
     pub stock: f64,
     pub min_stock: f64,
     pub is_service: bool,
@@ -35,6 +38,10 @@ pub struct ProductPayload {
     pub category_id: Option<i64>,
     pub cost_price: i64,
     pub sale_price: i64,
+    #[serde(default)]
+    pub wholesale_min_qty: Option<f64>,
+    #[serde(default)]
+    pub wholesale_price: Option<i64>,
     /// Used only on product creation as initial stock; stock updates go through adjust_stock.
     pub stock: Option<f64>,
     pub min_stock: f64,
@@ -119,4 +126,29 @@ pub struct CashSessionSummary {
     pub cancelled_count: i64,
     pub cancelled_total: i64,
     pub expected_cash: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeldCartItem {
+    pub id: i64,
+    pub held_cart_id: i64,
+    pub product_id: i64,
+    pub product_name_snapshot: String,
+    pub quantity: f64,
+    pub unit_price: i64,
+    pub is_wholesale: bool,
+    pub subtotal: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeldCart {
+    pub id: i64,
+    pub folio: String,
+    pub cart_type: String,
+    pub customer_name: Option<String>,
+    pub notes: Option<String>,
+    pub total: i64,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub items: Vec<HeldCartItem>,
 }

@@ -15,6 +15,8 @@ export interface Product {
   category_name: string | null;
   cost_price: number;
   sale_price: number;
+  wholesale_min_qty: number | null;
+  wholesale_price: number | null;
   stock: number;
   min_stock: number;
   is_service: boolean;
@@ -30,6 +32,8 @@ export interface ProductPayload {
   category_id: number | null;
   cost_price: number;
   sale_price: number;
+  wholesale_min_qty: number | null;
+  wholesale_price: number | null;
   stock: number | null;
   min_stock: number;
   is_service: boolean;
@@ -62,4 +66,19 @@ export function parseCurrencyToCents(value: string): number | null {
 
 export function formatStock(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(2).replace(/\.?0+$/, "");
+}
+
+export function getEffectiveUnitPrice(
+  product: Product,
+  quantity: number,
+): { unitPrice: number; isWholesale: boolean } {
+  if (
+    product.wholesale_min_qty !== null &&
+    product.wholesale_price !== null &&
+    product.wholesale_min_qty > 0 &&
+    quantity + 1e-9 >= product.wholesale_min_qty
+  ) {
+    return { unitPrice: product.wholesale_price, isWholesale: true };
+  }
+  return { unitPrice: product.sale_price, isWholesale: false };
 }

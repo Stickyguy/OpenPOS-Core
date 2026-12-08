@@ -196,6 +196,8 @@ mod tests {
                 category_id: Some(1),
                 cost_price: 1000,
                 sale_price: 2500,
+                wholesale_min_qty: None,
+                wholesale_price: None,
                 stock: Some(5.0),
                 min_stock: 1.0,
                 is_service: false,
